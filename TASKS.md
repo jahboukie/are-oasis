@@ -6,8 +6,8 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 — L2 Execution Engine (not started).**
-Last updated: 2026-12-22 by Wayfinder (commit `a5fc3f5` on `main`, https://github.com/jahboukie/are-oasis).
+**Current phase: 2 — L2 Execution Engine (decisions settled; runtime run-check pending).**
+Last updated: 2026-12-22 by Wayfinder (on top of commit `fd96af1` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -69,7 +69,7 @@ Last updated: 2026-12-22 by Wayfinder (commit `a5fc3f5` on `main`, https://githu
 - [x] Claude Code hooks → ledger (SessionStart, UserPromptSubmit, PostToolUse, SessionEnd) — `tool.use` entries recorded under Wayfinder
 - [x] Wayfinder registered; Phase 1 decisions/procedures/observations stored as sourced memories
 - [x] Test suite: 54 passed + 1 live network test passed
-- [ ] **MCP server live in Claude Code** — restart Claude Code and approve the `oasis` server from [.mcp.json](.mcp.json); then confirm `oasis_enter` works
+- [x] **MCP server live in Claude Code** — restart Claude Code and approve the `oasis` server from [.mcp.json](.mcp.json); then confirm `oasis_enter` works [2026-12-22: `oasis_enter(Wayfinder)` → session `s-8e6324fe886b4a00`, ledger seq 60; `audit_verify` ok, 63 entries, 0 errors; hooks recording `tool.use` for MCP calls, seq 62–63]
 
 ### Phase 1 follow-ups (non-blocking)
 - [ ] Make `.mcp.json` / `.claude/settings.json` portable (absolute `D:/My-Projects/oasis-ARE` paths today)
@@ -86,11 +86,20 @@ Exit criteria (PLAN.md §4): sandbox escapes blocked in tests · gate rejects < 
 Dogfood: from the end of this phase, all further changes to OASIS's own code pass through the gate.
 
 ### Decisions to settle first (store each as a `decision` memory)
-- [ ] CPython WASI runtime source (official CPython WASI build vs. other), pinned by sha256, stored outside git
-- [ ] How OASIS's own test suite runs behind the gate: it needs native extensions (`cryptography`) that do not
+- [~] CPython WASI runtime source (official CPython WASI build vs. other), pinned by sha256, stored outside git
+      — decided: CPython 3.15.3 from `brettcannon/cpython-wasi-build` v3.15.3, `python-3.15.3-wasi_sdk-33.zip`
+      sha256 `5c164233…ae09` (download matches GitHub digest), installed via audited `oasis runtime install` into
+      `.oasis/runtimes/<sha256>/` [memory m_892ea2eab25049ea]. **Missing:** proof that it starts under wasmtime-py 51
+      with limits — the probe was refused by the Claude Code auto-mode check; needs the user's OK [m_cd1df043f89846c0]
+- [x] How OASIS's own test suite runs behind the gate: it needs native extensions (`cryptography`) that do not
       exist in WASI → decide host-subprocess / container runner behind the same gate, with WASM for untrusted code
-- [ ] Changeset format (unified diff vs. full-file replacements) and where overlays live (`.oasis/overlays/<id>/`)
-- [ ] Which baseline suite is mandatory per target path (e.g. `tests/` for `src/oasis/**`)
+      — decided: `host` runner now (pytest subprocess on a temp repo copy + temp OASIS_HOME, clean env, timeout),
+      `runner=` recorded on every event; WSL/Docker `container` runner later [m_508b5da6a59f4fa6]
+- [x] Changeset format (unified diff vs. full-file replacements) and where overlays live (`.oasis/overlays/<id>/`)
+      — decided: full-file replacements with per-file `base_sha256`; unified diff generated for people [m_50157a41a7334019]
+- [x] Which baseline suite is mandatory per target path (e.g. `tests/` for `src/oasis/**`)
+      — decided: full `tests/` always; edits to existing tests, `src/oasis/exec/**`, `gate.toml`, CLAUDE.md,
+      PLAN.md → high-risk; rules in checked-in `gate.toml` [m_72691ac1826e466f]
 
 ### Sandbox — `src/oasis/exec/sandbox.py`
 - [ ] wasmtime engine with fuel limit, epoch interruption (wall-clock timeout), memory cap (store limits)
