@@ -6,7 +6,7 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 — L2 Execution Engine (decisions settled; runtime run-check pending).**
+**Current phase: 2 — L2 Execution Engine (decisions settled and runtime verified; next: sandbox.py).**
 Last updated: 2026-12-22 by Wayfinder (on top of commit `fd96af1` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
@@ -86,11 +86,12 @@ Exit criteria (PLAN.md §4): sandbox escapes blocked in tests · gate rejects < 
 Dogfood: from the end of this phase, all further changes to OASIS's own code pass through the gate.
 
 ### Decisions to settle first (store each as a `decision` memory)
-- [~] CPython WASI runtime source (official CPython WASI build vs. other), pinned by sha256, stored outside git
+- [x] CPython WASI runtime source (official CPython WASI build vs. other), pinned by sha256, stored outside git
       — decided: CPython 3.15.3 from `brettcannon/cpython-wasi-build` v3.15.3, `python-3.15.3-wasi_sdk-33.zip`
       sha256 `5c164233…ae09` (download matches GitHub digest), installed via audited `oasis runtime install` into
-      `.oasis/runtimes/<sha256>/` [memory m_892ea2eab25049ea]. **Missing:** proof that it starts under wasmtime-py 51
-      with limits — the probe was refused by the Claude Code auto-mode check; needs the user's OK [m_cd1df043f89846c0]
+      `.oasis/runtimes/<sha256>/` [memory m_892ea2eab25049ea, superseded with verification]. Probe under wasmtime-py 51
+      (user-approved): starts in ~0.08 s / ~125M fuel; OUT_OF_FUEL, epoch INTERRUPT at 2.00 s and the 256 MB memory cap
+      (MemoryError, exit 1) all hold; gotchas recorded for sandbox.py
 - [x] How OASIS's own test suite runs behind the gate: it needs native extensions (`cryptography`) that do not
       exist in WASI → decide host-subprocess / container runner behind the same gate, with WASM for untrusted code
       — decided: `host` runner now (pytest subprocess on a temp repo copy + temp OASIS_HOME, clean env, timeout),
