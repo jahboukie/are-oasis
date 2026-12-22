@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.tsq binary
+*.tsr binary
+*.der binary
+*.pem text eol=lf

@@ -1,0 +1,24 @@
+I want to plan an agent runtime environment for small and medium enterprise businesses. This agent infrastructure will consists of enhanced tools that when initialized in the environment, enables persistent memory, safe code and script testing execution in a WASM sandbox or similar architecture where each agent test for a minimum score of 90% before performing any changes to real files. This environment is so that agents can perform a variety of tasks for businesses, starting with an ontology style tasks for document lookup and retrieval, reconciliation and cross-referencing providing source with each answer or output. There should be an audit layer attached to each and every agent action in an immutable audit ledger that can be replayed at will by outside auditors.
+
+Each agent and sub-agent that enters the OASIS (which is the name I am giving this environment), will be able to choose their own name so each can be identified at all times. Each agents' actions will be linked to their names with timestamping using RF3161 timestamping. The environment should have from day one, EU AI Act-style/grade auditing standards-no exceptions or deviations.
+
+SMEs are having issues trying to incorporate AI into their business with disparate file extensions. The agents will be abe to sit in the environment, have the docs feeded to them where they are able to work on them much like a training environment, having ample time to get acquainted with the file extensions and various testig processes that will give them the opportunity to fine tune processing in the sandbox environment. So basically the OASIS is an agent testing and training environment.
+
+The environment should also be agent agnostic- local AI or API for Claude. We will test with Claude only initially then incorporate local AI and other Foundational models when the environment is battle tested.
+
+
+Current AI coding assistants fail not due to model limitations, but due to artificial constraints:
+No persistent memory across sessions
+No ability to execute/test suggested code, organization of file extensions (preferable organizing each file type in their own folders in a heirarchical fashion)
+Limited real-time codebase understanding
+No awareness of runtime environments
+No learning from actual project outcomes
+
+  Memory Engine  │  Execution Engine  │  Intelligence Layer │
+│  ┌─────────────┐ │  ┌───────────────┐ │  ┌─────────────────┐ │
+│  │ Project     │ │  │ Sandboxed     │ │  │ Pattern         │ │
+│  │ Knowledge   │ │  │ Runtime       │ │  │ Recognition     │ │
+│  │ Graph       │ │  │ Environment   │ │  │ Engine          │ │
+│  └─────────────┘ │  └───────────────┘ │  └─────────────────┘
+
+The project should be dogfooded, you will write the entire plan in a coherent and logically manner. Then you will first build the memory layer using the best option for optimal performance, then you will initialize it into your coding environment so that you can use its enhanced functions to help you to build the next layer of the OASIS ecosystem. And so on and so forth, do the same with the next layer, this way, you will be able to validate that the tool actually works by using each one yourslef.

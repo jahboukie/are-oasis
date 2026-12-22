@@ -1,0 +1,49 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"D:/My-Projects/oasis-ARE/.venv/Scripts/python.exe\" -m oasis --home \"D:/My-Projects/oasis-ARE/.oasis\" hook session-start --agent Wayfinder",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"D:/My-Projects/oasis-ARE/.venv/Scripts/python.exe\" -m oasis --home \"D:/My-Projects/oasis-ARE/.oasis\" hook prompt --agent Wayfinder",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"D:/My-Projects/oasis-ARE/.venv/Scripts/python.exe\" -m oasis --home \"D:/My-Projects/oasis-ARE/.oasis\" hook post-tool --agent Wayfinder",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"D:/My-Projects/oasis-ARE/.venv/Scripts/python.exe\" -m oasis --home \"D:/My-Projects/oasis-ARE/.oasis\" hook session-end --agent Wayfinder",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

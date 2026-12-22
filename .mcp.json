@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "oasis": {
+      "command": "D:/My-Projects/oasis-ARE/.venv/Scripts/python.exe",
+      "args": ["-m", "oasis.mcp_server"],
+      "env": {
+        "OASIS_HOME": "D:/My-Projects/oasis-ARE/.oasis"
+      }
+    }
+  }
+}

@@ -1,0 +1,241 @@
+"""`oasis` command line. Every command that acts as an agent signs as that agent."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+
+def _print(obj) -> None:
+    print(json.dumps(obj, indent=2, ensure_ascii=False, default=str))
+
+
+def _sources(items):
+    return [s for s in (items or [])]
+
+
+def _rt(args):
+    from .runtime import Oasis
+
+    return Oasis(home=args.home)
+
+
+def _session(rt, args):
+    agent = args.agent or os.environ.get("OASIS_AGENT")
+    if not agent:
+        sys.exit("error: --agent NAME (or $OASIS_AGENT) is required: every action is attributed to a named agent")
+    sid = args.session or os.environ.get("OASIS_SESSION") or "cli"
+    if rt.identity.get(agent) is None:
+        return rt.enter(agent, session_id=sid, client="cli")
+    return rt.identity.resume(agent, sid)
+
+
+def cmd_init(args):
+    with _rt(args) as rt:
+        _print({"home": str(rt.cfg.home), "instance_id": rt.ledger.instance_id, "head_seq": rt.ledger.head().seq})
+
+
+def cmd_status(args):
+    with _rt(args) as rt:
+        _print(rt.status())
+
+
+def cmd_agent(args):
+    with _rt(args) as rt:
+        if args.agent_cmd == "register":
+            _print(rt.identity.register(args.name, args.kind, args.parent, args.model))
+        elif args.agent_cmd == "enter":
+            _print(rt.enter(args.name, kind=args.kind, parent=args.parent, model=args.model, client="cli").to_dict())
+        elif args.agent_cmd == "list":
+            _print(rt.identity.list())
+        elif args.agent_cmd == "suspend":
+            _print(rt.identity.suspend(args.name, args.reason).to_dict())
+        elif args.agent_cmd == "reinstate":
+            _print(rt.identity.reinstate(args.name, args.reason).to_dict())
+
+
+def cmd_mem(args):
+    with _rt(args) as rt:
+        m = rt.memory
+        c = args.mem_cmd
+        if c == "erase":
+            _print(m.erase(args.id, args.reason))
+            return
+        s = _session(rt, args)
+        if c == "remember":
+            _print(m.remember(s, args.content, args.kind, args.tag, _sources(args.source), args.entity, args.confidence))
+        elif c == "recall":
+            _print(m.recall(s, args.query, args.kind, args.tag, args.limit, args.all))
+        elif c == "get":
+            _print(m.get(s, args.id))
+        elif c == "relate":
+            _print(m.relate(s, args.subject, args.predicate, args.object, _sources(args.source), args.confidence))
+        elif c == "graph":
+            _print(m.graph(s, args.entity, args.depth))
+        elif c == "supersede":
+            _print(m.supersede(s, args.id, args.content, args.reason,
+                               sources=_sources(args.source) if args.source else None))
+        elif c == "retract":
+            _print(m.retract(s, args.id, args.reason))
+        elif c == "stats":
+            _print(m.stats())
+
+
+def cmd_audit(args):
+    with _rt(args) as rt:
+        c = args.audit_cmd
+        if c == "verify":
+            rep = rt.ledger.verify(check_tsa=not args.no_tsa)
+            _print(rep.to_dict())
+            sys.exit(0 if rep.ok else 1)
+        elif c == "tail":
+            for e in rt.ledger.tail(args.n, args.agent, args.action):
+                d = e.to_dict()
+                if args.brief:
+                    d = {k: d[k] for k in ("seq", "ts", "agent", "session_id", "action", "attrs")}
+                print(json.dumps(d, ensure_ascii=False, default=str))
+        elif c == "replay":
+            from .replay import narrate, replay
+
+            if args.narrate:
+                for line in narrate(rt.ledger, args.start, args.upto, args.agent):
+                    print(line)
+                return
+            out = replay(rt.ledger, args.upto, live=rt.memory, check_tsa=not args.no_tsa)
+            _print(out)
+            sys.exit(0 if out["ok"] else 1)
+        elif c == "anchor":
+            if args.if_due and not rt.anchorer.due():
+                _print({"ok": True, "skipped": "not due", "pending": rt.anchorer.pending()})
+                return
+            res = rt.anchorer.anchor(force=True)
+            _print(res.to_dict())
+            sys.exit(0 if res.ok else 1)
+        elif c == "export":
+            from .export import export_bundle
+
+            _print(export_bundle(rt.ledger, args.out))
+
+
+def cmd_hook(args):
+    from .hooks import main as hook_main
+
+    sys.exit(hook_main(args.event, args.agent, args.home))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="oasis", description="OASIS agent runtime environment")
+    p.add_argument("--home", help="OASIS_HOME directory (default: $OASIS_HOME or nearest .oasis)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def agent_opts(sp):
+        sp.add_argument("--agent", help="acting agent's name (or $OASIS_AGENT)")
+        sp.add_argument("--session", help="session id (or $OASIS_SESSION; default 'cli')")
+
+    sp = sub.add_parser("init", help="create (or open) an OASIS instance")
+    sp.set_defaults(fn=cmd_init)
+    sp = sub.add_parser("status", help="instance summary")
+    sp.set_defaults(fn=cmd_status)
+
+    ag = sub.add_parser("agent", help="identities").add_subparsers(dest="agent_cmd", required=True)
+    for name in ("register", "enter"):
+        sp = ag.add_parser(name)
+        sp.add_argument("name")
+        sp.add_argument("--kind", default="agent", choices=["agent", "subagent"])
+        sp.add_argument("--parent")
+        sp.add_argument("--model")
+        sp.set_defaults(fn=cmd_agent)
+    ag.add_parser("list").set_defaults(fn=cmd_agent)
+    for name in ("suspend", "reinstate"):
+        sp = ag.add_parser(name)
+        sp.add_argument("name")
+        sp.add_argument("--reason", required=True)
+        sp.set_defaults(fn=cmd_agent)
+
+    mem = sub.add_parser("mem", help="memory engine").add_subparsers(dest="mem_cmd", required=True)
+    sp = mem.add_parser("remember")
+    sp.add_argument("content")
+    sp.add_argument("--kind", default="fact")
+    sp.add_argument("--tag", action="append", default=[])
+    sp.add_argument("--source", action="append", help="uri[#locator]; repeatable")
+    sp.add_argument("--entity", action="append", help="name[:type]; repeatable")
+    sp.add_argument("--confidence", type=float, default=1.0)
+    sp = mem.add_parser("recall")
+    sp.add_argument("query")
+    sp.add_argument("--kind", action="append")
+    sp.add_argument("--tag", action="append")
+    sp.add_argument("--limit", type=int, default=10)
+    sp.add_argument("--all", action="store_true", help="include superseded/retracted")
+    sp = mem.add_parser("get")
+    sp.add_argument("id")
+    sp = mem.add_parser("relate")
+    sp.add_argument("subject")
+    sp.add_argument("predicate")
+    sp.add_argument("object")
+    sp.add_argument("--source", action="append")
+    sp.add_argument("--confidence", type=float, default=1.0)
+    sp = mem.add_parser("graph")
+    sp.add_argument("entity")
+    sp.add_argument("--depth", type=int, default=1)
+    sp = mem.add_parser("supersede")
+    sp.add_argument("id")
+    sp.add_argument("content")
+    sp.add_argument("--reason", required=True)
+    sp.add_argument("--source", action="append")
+    sp = mem.add_parser("retract")
+    sp.add_argument("id")
+    sp.add_argument("--reason", required=True)
+    mem.add_parser("stats")
+    sp = mem.add_parser("erase", help="GDPR erasure (operator)")
+    sp.add_argument("id")
+    sp.add_argument("--reason", required=True)
+    for sp in mem.choices.values():
+        if sp.prog.split()[-1] not in ("erase", "stats"):
+            agent_opts(sp)
+        sp.set_defaults(fn=cmd_mem)
+
+    au = sub.add_parser("audit", help="ledger verification and export").add_subparsers(dest="audit_cmd", required=True)
+    sp = au.add_parser("verify")
+    sp.add_argument("--no-tsa", action="store_true")
+    sp = au.add_parser("tail")
+    sp.add_argument("-n", type=int, default=20)
+    sp.add_argument("--agent")
+    sp.add_argument("--action", help="e.g. memory.* or tool.use")
+    sp.add_argument("--brief", action="store_true")
+    sp = au.add_parser("replay")
+    sp.add_argument("--upto", type=int)
+    sp.add_argument("--start", type=int, default=0)
+    sp.add_argument("--agent")
+    sp.add_argument("--narrate", action="store_true", help="print a human-readable timeline")
+    sp.add_argument("--no-tsa", action="store_true")
+    sp = au.add_parser("anchor")
+    sp.add_argument("--if-due", action="store_true")
+    sp = au.add_parser("export")
+    sp.add_argument("out")
+    for sp in au.choices.values():
+        sp.set_defaults(fn=cmd_audit)
+
+    sp = sub.add_parser("hook", help="Claude Code hook entry point (reads hook JSON on stdin)")
+    sp.add_argument("event", choices=["session-start", "prompt", "post-tool", "session-end"])
+    sp.add_argument("--agent", required=True)
+    sp.set_defaults(fn=cmd_hook)
+    return p
+
+
+def main(argv=None) -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    args = build_parser().parse_args(argv)
+    try:
+        args.fn(args)
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
