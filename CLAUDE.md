@@ -7,6 +7,9 @@ This project is dogfooded: build each layer with the layers already built. Maste
    Sub-agents choose their own names and enter with `kind="subagent", parent="Wayfinder"`.
 2. `memory_recall` the topic you are about to work on before reading code — decisions, gotchas and
    environment quirks from earlier sessions live there, each with its source.
+3. Open [TASKS.md](TASKS.md): it tracks progress against PLAN.md. Work the first open item of the current
+   phase, and tick items (with evidence) as soon as they are verified. Update "Current phase" and
+   "Last updated" before the session ends.
 
 ## While working
 - Store decisions (`kind="decision"`), reusable how-tos/gotchas (`"procedure"`), and measurements

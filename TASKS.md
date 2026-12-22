@@ -1,0 +1,167 @@
+# OASIS — task tracker
+
+Working checklist for [PLAN.md](PLAN.md). **Read this at the start of every session**, after entering
+OASIS and recalling memory (see [CLAUDE.md](CLAUDE.md)). Tick items only when they are verified (tests
+pass / command output seen), and add the evidence in brackets. Keep it in step with PLAN.md §4 (roadmap).
+
+Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
+
+**Current phase: 2 — L2 Execution Engine (not started).**
+Last updated: 2026-12-22 by Wayfinder (commit `a5fc3f5` on `main`, https://github.com/jahboukie/are-oasis).
+
+---
+
+## Session start checklist (every session)
+
+- [ ] `oasis_enter(name="Wayfinder")` (MCP) — or CLI with `OASIS_AGENT=Wayfinder`
+- [ ] `memory_recall` the topic of the next open task below
+- [ ] `.venv/Scripts/python.exe -m pytest -q` is green before changing anything
+- [ ] `oasis audit verify` is ok
+- [ ] Pick the first open item in the current phase; update this file when it is done
+
+---
+
+## Phase 0 — Plan
+
+- [x] Master plan written: [PLAN.md](PLAN.md) (vision, L0–L6 architecture, compliance mapping, roadmap, honest limits)
+- [x] Stack chosen: Python 3.13 venv, SQLite (WAL + FTS5), cryptography, asn1crypto, mcp 2.x, wasmtime
+- [x] Git repo initialised and pushed (`main`, first commit `a5fc3f5`); `.oasis/` and `.venv/` ignored; `.gitattributes` forces LF
+
+## Phase 1 — L0 Trust Kernel + L1 Memory Engine ✅ (exit criteria met)
+
+### L0 Identity — [src/oasis/identity.py](src/oasis/identity.py), [src/oasis/keys.py](src/oasis/keys.py)
+- [x] Self-chosen names (`^[A-Za-z][A-Za-z0-9_-]{2,31}$`, case-insensitive unique, immutable, reserved names refused)
+- [x] Ed25519 key per agent; public key recorded in the ledger at `agent.register`
+- [x] Sub-agents require a registered parent (`kind="subagent"`)
+- [x] Lifecycle events: `agent.register`, `agent.enter`, `agent.exit`, `agent.suspend`, `agent.reinstate`
+- [x] Suspended agents cannot act (kill switch) [tests/test_identity.py]
+
+### L0 Audit ledger — [src/oasis/ledger.py](src/oasis/ledger.py), [src/oasis/verify.py](src/oasis/verify.py)
+- [x] Hash-chained, Ed25519-signed entries from a genesis signed by the instance key
+- [x] UPDATE/DELETE blocked by triggers; `BEGIN IMMEDIATE` multi-process appends [tests/test_ledger.py]
+- [x] Tamper detection: out-of-band row edit, deleted entry, payload content edit, forged signature, wrong signing key [tests/test_ledger.py, tests/test_identity.py]
+- [x] Salted payload store; GDPR erasure via audited `privacy.erase`, chain still verifies
+- [x] Reads are audited (`memory.recall`, `memory.get`, `memory.graph`)
+
+### L0 RFC 3161 anchoring — [src/oasis/tsa.py](src/oasis/tsa.py), [src/oasis/anchor.py](src/oasis/anchor.py)
+- [x] Checkpoint policy: 100 entries / 600 s / session end / on demand
+- [x] DigiCert primary, FreeTSA fallback; only SHA-256 leaves the machine
+- [x] Full CMS verification (imprint, nonce, messageDigest, signature, timeStamping EKU, validity)
+- [x] Anchors saved as `.tsq`/`.tsr`; live DigiCert anchor verified with `openssl ts -verify` → `Verification: OK`
+- [~] Offline handling: a failed anchor leaves entries pending and the next due check retries; no dedicated queue/backoff yet
+
+### L0 Replay & export — [src/oasis/replay.py](src/oasis/replay.py), [src/oasis/export.py](src/oasis/export.py)
+- [x] `oasis audit replay`: verify + rebuild memory from ledger; replay digest == live digest
+- [x] `oasis audit replay --narrate` timeline
+- [x] `oasis audit export`: self-contained bundle with standalone `verify_bundle.py`, signed manifest, OpenSSL instructions
+
+### L1 Memory — [src/oasis/memory/](src/oasis/memory/)
+- [x] Event-sourced projection; `projector.apply` shared by live sync and replay
+- [x] Kinds: fact, episode, decision, procedure, observation; supersede / retract / erase
+- [x] Mandatory provenance (self-source `oasis-ledger:seq/N` when none given)
+- [x] Knowledge graph: entities, typed relations with sources, mentions, neighbourhood query
+- [x] Hybrid retrieval (BM25 + graph + recency + confidence) with score breakdown and sources
+- [x] Benchmark at 10k memories: retrieval p95 27 ms (target < 50), write ~505/s, verify 2.3 s [bench/bench_memory.py]
+
+### Interfaces & dogfooding
+- [x] CLI `oasis` (init, status, agent, mem, audit, hook) — [src/oasis/cli.py](src/oasis/cli.py)
+- [x] MCP server with 11 tools; stdio smoke test passes [tests/test_mcp.py]
+- [x] Claude Code hooks → ledger (SessionStart, UserPromptSubmit, PostToolUse, SessionEnd) — `tool.use` entries recorded under Wayfinder
+- [x] Wayfinder registered; Phase 1 decisions/procedures/observations stored as sourced memories
+- [x] Test suite: 54 passed + 1 live network test passed
+- [ ] **MCP server live in Claude Code** — restart Claude Code and approve the `oasis` server from [.mcp.json](.mcp.json); then confirm `oasis_enter` works
+
+### Phase 1 follow-ups (non-blocking)
+- [ ] Make `.mcp.json` / `.claude/settings.json` portable (absolute `D:/My-Projects/oasis-ARE` paths today)
+- [ ] Hook latency ~230 ms/call → persistent hook daemon if it becomes a bottleneck
+- [ ] Phase 1.5: real `Embedder` backend (optional `[vectors]` extra) for semantic recall
+- [ ] Anchor retry queue with backoff + `oasis status` showing unanchored entries
+- [ ] README.md for GitHub visitors (quick start, verify-an-export walkthrough)
+
+---
+
+## Phase 2 — L2 Execution Engine ⏳ (current)
+
+Exit criteria (PLAN.md §4): sandbox escapes blocked in tests · gate rejects < 90 % · promotion is atomic and audited.
+Dogfood: from the end of this phase, all further changes to OASIS's own code pass through the gate.
+
+### Decisions to settle first (store each as a `decision` memory)
+- [ ] CPython WASI runtime source (official CPython WASI build vs. other), pinned by sha256, stored outside git
+- [ ] How OASIS's own test suite runs behind the gate: it needs native extensions (`cryptography`) that do not
+      exist in WASI → decide host-subprocess / container runner behind the same gate, with WASM for untrusted code
+- [ ] Changeset format (unified diff vs. full-file replacements) and where overlays live (`.oasis/overlays/<id>/`)
+- [ ] Which baseline suite is mandatory per target path (e.g. `tests/` for `src/oasis/**`)
+
+### Sandbox — `src/oasis/exec/sandbox.py`
+- [ ] wasmtime engine with fuel limit, epoch interruption (wall-clock timeout), memory cap (store limits)
+- [ ] WASI config: only the overlay dir preopened, no network, stdout/stderr captured, env scrubbed
+- [ ] Every run is a ledger event (`exec.run`: who, what, limits, exit status, output hashes)
+
+### Overlay & Changeset — `src/oasis/exec/overlay.py`, `changeset.py`
+- [ ] Copy-on-write overlay of the targeted files; real files untouched
+- [ ] Changeset model: author agent, file changes, agent-written tests, risk flag
+- [ ] Path safety: reject `..`, absolute paths, symlinks out of the overlay, writes to `.oasis/`
+
+### Gate — `src/oasis/exec/gate.py`
+- [ ] Score = required tests passed ÷ total, baseline tests (not written by the agent) always included
+- [ ] Hard gates independent of score: no writes outside overlay, limits respected, no new baseline failures
+- [ ] `gate.score` ledger event with per-test results; < 90 % → rejected and recorded
+
+### Promotion — `src/oasis/exec/promote.py`
+- [ ] Atomic apply (backup → write temp → rename), rollback on failure, `change.promote` ledger event
+- [ ] High-risk changesets go to a pending-approval state (stub for the L6 queue)
+- [ ] `oasis change rollback <id>` restores the backup, audited
+
+### Interfaces
+- [ ] MCP tools: `sandbox_run`, `changeset_submit`, `changeset_status`, `changeset_promote`
+- [ ] CLI: `oasis exec run`, `oasis change submit|status|promote|rollback`
+- [ ] Replay covers exec/gate/promote events (state digest includes changeset projection)
+
+### Tests (exit criteria)
+- [ ] Escape attempts blocked: read outside preopen, path traversal, symlink escape, network, fuel bomb, memory bomb, infinite loop
+- [ ] Gate rejects a changeset scoring 89 %; accepts at 90 %; hard gate overrides a 100 % score
+- [ ] Promotion atomic under simulated crash; every step in the ledger; replay still equals live
+- [ ] Container fallback for native PowerShell/bash scripts — design recorded; implementation may slip to a later phase
+
+### Dogfood switch-over
+- [ ] First OASIS change promoted through its own gate (record the changeset id here)
+- [ ] CLAUDE.md updated: changes to OASIS code go through `changeset_submit` → gate → promote
+
+---
+
+## Phase 3 — L3 Ingestion & File Library
+
+Exit: library + parsers for PDF, DOCX, XLSX, CSV, EML; exercises graded. Dogfood: OASIS's own docs are the first corpus.
+- [ ] Content-addressed, read-only ingest (`ingest.file` ledger event, sha256 identity, dedup)
+- [ ] Library hierarchy `library/<family>/<ext>/` incl. `unknown/<ext>/`; archives unpacked into own entries
+- [ ] Parsers run inside the L2 sandbox; emit text, structure, locators (page / cell / line)
+- [ ] Parsers: PDF, DOCX, XLSX, CSV, EML (then ODT, XLS, MSG, images/OCR)
+- [ ] Training ground: graded exercises per file type with ground truth; scores ledgered; winning approaches stored as `procedure` memories
+- [ ] Ingest PLAN.md, CLAUDE.md, TASKS.md and a sample SME corpus
+
+## Phase 4 — L4 Intelligence Layer
+
+Exit: cited answers only; reconciliation finds seeded discrepancies. Dogfood: Wayfinder answers questions about the OASIS codebase with citations.
+- [ ] SME ontology: Party, Invoice, PurchaseOrder, Contract, Payment, Account, LineItem, Document + relations
+- [ ] Extraction into the graph, every fact → document hash + locator
+- [ ] Cited retrieval: answers without sources are refused
+- [ ] Reconciliation (invoice ↔ PO ↔ payment ↔ bank line), rule + fuzzy matching, discrepancy reports citing both sides
+- [ ] Pattern recognition: rank procedures by scored outcomes from L2/L3
+
+## Phase 5 — L5 Model adapters
+
+Exit: a local model and the Claude API both run the Phase 3 exercises under their own names.
+- [ ] Claude API / Agent SDK runner
+- [ ] OpenAI-compatible adapter (Ollama, llama.cpp, vLLM)
+- [ ] Cross-process identity isolation per agent (closes the "same-process identity" limit)
+- [ ] Side-by-side model comparison on the graded exercises
+
+## Phase 6 — L6 Governance & Operations
+
+Exit: approval queue, RBAC, WORM backend, key rotation. Dogfood: operator role used for every promotion.
+- [ ] Human-oversight approval queue (consumes Phase 2 high-risk changesets)
+- [ ] RBAC: agent, operator, auditor
+- [ ] Retention policy for redactable payloads (ledger never deleted)
+- [ ] WORM / object-lock ledger backend
+- [ ] Key rotation; OS keyring / HSM keys
+- [ ] Two independent TSAs anchoring each checkpoint; qualified (eIDAS) TSA option
