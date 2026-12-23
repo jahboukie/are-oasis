@@ -19,6 +19,7 @@ class Oasis:
         self._runtimes = None
         self._sandbox = None
         self._changesets = None
+        self._gate = None
 
     @property
     def runtimes(self):
@@ -37,6 +38,15 @@ class Oasis:
 
             self._changesets = Changesets(self.ledger)
         return self._changesets
+
+    @property
+    def gate(self):
+        """The 90 % gate (L2), with the host runner by default."""
+        if self._gate is None:
+            from .exec.gate import Gate
+
+            self._gate = Gate(self.ledger, self.changesets)
+        return self._gate
 
     @property
     def sandbox(self):

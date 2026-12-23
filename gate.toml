@@ -16,3 +16,11 @@ suites = ["tests"]
 modify_existing = ["tests/**"]
 # ANY change under these paths needs human approval, even at a 100 % score.
 any_change = ["src/oasis/exec/**", "gate.toml", "CLAUDE.md", "PLAN.md"]
+
+[runner]
+# Before scoring, the gate imports this package with PYTHONPATH=<tree>/src and refuses to score
+# unless it comes from the materialized tree (the venv's editable install points at the real
+# repo; see OASIS memory m_311a7c83d9094309).
+package = "oasis"
+# Wall-clock limit per test run (the base run and the change run each get this).
+timeout_s = 900

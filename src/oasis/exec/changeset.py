@@ -41,6 +41,8 @@ DEFAULT_RULES = {
         "modify_existing": ["tests/**"],
         "any_change": ["src/oasis/exec/**", "gate.toml", "CLAUDE.md", "PLAN.md"],
     },
+    # package: imported before scoring and required to come from the materialized tree
+    "runner": {"package": None, "timeout_s": 900.0},
 }
 
 
@@ -64,7 +66,13 @@ def load_rules(repo: Path) -> tuple[dict, str]:
         "high_risk": {
             k: list(data.get("high_risk", {}).get(k, v)) for k, v in DEFAULT_RULES["high_risk"].items()
         },
+        "runner": {
+            "package": data.get("runner", {}).get("package", DEFAULT_RULES["runner"]["package"]),
+            "timeout_s": float(data.get("runner", {}).get("timeout_s", DEFAULT_RULES["runner"]["timeout_s"])),
+        },
     }
+    if not (0 < rules["threshold"] <= 1):
+        raise ChangesetError("gate.toml: threshold must be in (0, 1]")
     return rules, "gate.toml"
 
 

@@ -182,6 +182,17 @@ def cmd_change(args):
             _print(cs.list(args.n))
         elif c == "materialize":
             _print(cs.materialize(s, args.id, args.dest))
+        elif c == "score":
+            res = rt.gate.score(s, args.id, keep=args.keep, fresh_baseline=args.fresh_baseline,
+                                timeout_s=args.timeout)
+            d = res.to_dict()
+            if not args.verbose:
+                d["detail"] = {k: v for k, v in d["detail"].items() if k not in ("results", "change_output_tail")}
+            _print(d)
+            sys.exit(0 if res.accepted else 3)
+        elif c == "status":
+            summary = cs.get(args.id).summary()
+            _print({**summary, "gate": rt.gate.latest(args.id)})
 
 
 def cmd_hook(args):
@@ -326,6 +337,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp = ch.add_parser("materialize", help="build repository snapshot + changes in a new directory")
     sp.add_argument("id")
     sp.add_argument("dest")
+    sp = ch.add_parser("score", help="run the 90 %% gate on a changeset (exit 0 accepted, 3 rejected)")
+    sp.add_argument("id")
+    sp.add_argument("--timeout", type=float, help="seconds per test run (default: gate.toml)")
+    sp.add_argument("--fresh-baseline", action="store_true", help="re-run the base suite even if cached")
+    sp.add_argument("--keep", action="store_true", help="keep the temporary trees for inspection")
+    sp.add_argument("--verbose", action="store_true", help="include per-test results and output tail")
+    sp = ch.add_parser("status", help="changeset summary and its latest gate verdict")
+    sp.add_argument("id")
     for sp in ch.choices.values():
         agent_opts(sp)
         sp.set_defaults(fn=cmd_change)

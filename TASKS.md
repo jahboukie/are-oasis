@@ -6,7 +6,7 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 — L2 Execution Engine (sandbox, overlay & changeset done; next: gate).**
+**Current phase: 2 — L2 Execution Engine (sandbox, overlay & changeset, gate done; next: promotion).**
 Last updated: 2026-12-23 by Wayfinder (on top of commit `8b93856` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
@@ -150,9 +150,17 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
   tree [m_311a7c83d9094309; full suite passed in the copy with it: 141 in ~80 s]
 
 ### Gate — `src/oasis/exec/gate.py`
-- [ ] Score = required tests passed ÷ total, baseline tests (not written by the agent) always included
-- [ ] Hard gates independent of score: no writes outside overlay, limits respected, no new baseline failures
-- [ ] `gate.score` ledger event with per-test results; < 90 % → rejected and recorded
+- [x] Score = required tests passed ÷ total, baseline tests (not written by the agent) always included —
+      base run (cached as `gate.baseline` by tree digest) + change run of the full baseline suites;
+      skips on both runs excluded, agent skips count as not passed; exact Fraction comparison
+      [tests/test_gate.py; m_9132cb1b257045c6]
+- [x] Hard gates independent of score: no writes outside overlay (`repo_modified`), limits respected
+      (`timeout`, `runner_error`), no new baseline failures (`baseline_regression`, incl. skipped/missing),
+      plus `wrong_code` (import check: package must come from the tree), `stale_base`, `no_tests`, `interrupted`
+- [x] `gate.score` ledger event with per-test results; < 90 % → rejected and recorded — `gate.start` →
+      `gate.score` (verdict/score/counts/hard failures in attrs, per-test ids in the payload)
+      [live: c_7c6f22a64a5c4715 accepted 159/159 (seq 364); c_538a1654b188418a rejected 113/158 with 45
+      regressions, cached base, 1 min]
 
 ### Promotion — `src/oasis/exec/promote.py`
 - [ ] Atomic apply (backup → write temp → rename), rollback on failure, `change.promote` ledger event
@@ -162,14 +170,16 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
 ### Interfaces
 - [ ] MCP tools: `sandbox_run`, `changeset_submit`, `changeset_status`, `changeset_promote`
 - [~] CLI: `oasis exec run`, `oasis change submit|status|promote|rollback` — done: `oasis exec run`,
-      `oasis runtime fetch|install|list|verify`, `oasis change submit|show|list|materialize`;
-      missing: `oasis change status|promote|rollback` (need the gate and promotion)
+      `oasis runtime fetch|install|list|verify`, `oasis change submit|show|list|materialize|score|status`;
+      missing: `oasis change promote|rollback` (need promotion)
 - [ ] Replay covers exec/gate/promote events (state digest includes changeset projection)
 
 ### Tests (exit criteria)
 - [x] Escape attempts blocked: read outside preopen, path traversal, symlink escape, network, fuel bomb, memory bomb, infinite loop
       [tests/test_sandbox.py — also junction escape and writes to read-only /lib; full suite 140 passed in ~76 s]
-- [ ] Gate rejects a changeset scoring 89 %; accepts at 90 %; hard gate overrides a 100 % score
+- [x] Gate rejects a changeset scoring 89 %; accepts at 90 %; hard gate overrides a 100 % score
+      [tests/test_gate.py: 89/100 rejected, 90/100 accepted, 100 % with a vanished baseline test rejected;
+      real host runs: 9/10 accepted, 9/11 rejected]
 - [ ] Promotion atomic under simulated crash; every step in the ledger; replay still equals live
 - [ ] Container fallback for native PowerShell/bash scripts — design recorded; implementation may slip to a later phase
 
