@@ -162,6 +162,24 @@ def _stage_changes(stage: str | None, deletes: list[str] | None) -> list[dict]:
     return changes
 
 
+def _interactive_console() -> bool:
+    """True only for a real interactive terminal. On Windows, isatty() is also True for the NUL
+    device (`< /dev/null`, `< NUL`), so additionally require a console handle."""
+    if not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import msvcrt
+
+        mode = ctypes.c_uint32()
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def cmd_change(args):
     with _rt(args) as rt:
         s = _session(rt, args)
@@ -192,7 +210,28 @@ def cmd_change(args):
             sys.exit(0 if res.accepted else 3)
         elif c == "status":
             summary = cs.get(args.id).summary()
-            _print({**summary, "gate": rt.gate.latest(args.id)})
+            _print({**summary, **rt.promoter.status(args.id)})
+        elif c == "promote":
+            res = rt.promoter.promote(s, args.id)
+            _print(res)
+            sys.exit(0 if res["state"] == "promoted" else 4)
+        elif c == "approve":
+            # L6 stub for human oversight: only from an interactive terminal, typed confirmation.
+            if not _interactive_console():
+                sys.exit("error: approval needs a person at an interactive terminal")
+            summary = cs.get(args.id).summary()
+            _print({**summary, **rt.promoter.status(args.id)})
+            try:
+                typed = input(f"Approving as {s.agent}. Type the changeset id to approve it: ").strip()
+            except EOFError:
+                sys.exit("error: no confirmation typed; nothing approved")
+            if typed != args.id:
+                sys.exit("error: confirmation did not match; nothing approved")
+            _print(rt.promoter.approve(s, args.id, args.reason))
+        elif c == "rollback":
+            _print(rt.promoter.rollback(s, args.id, args.reason))
+        elif c == "recover":
+            _print(rt.promoter.recover(s))
 
 
 def cmd_hook(args):
@@ -343,8 +382,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--fresh-baseline", action="store_true", help="re-run the base suite even if cached")
     sp.add_argument("--keep", action="store_true", help="keep the temporary trees for inspection")
     sp.add_argument("--verbose", action="store_true", help="include per-test results and output tail")
-    sp = ch.add_parser("status", help="changeset summary and its latest gate verdict")
+    sp = ch.add_parser("status", help="changeset summary, lifecycle state and latest gate verdict")
     sp.add_argument("id")
+    sp = ch.add_parser("promote", help="apply a gate-accepted changeset to the real files (exit 4 if parked)")
+    sp.add_argument("id")
+    sp = ch.add_parser("approve", help="human approval of a high-risk changeset (interactive terminal only)")
+    sp.add_argument("id")
+    sp.add_argument("--reason", required=True)
+    sp = ch.add_parser("rollback", help="restore the files a promotion replaced")
+    sp.add_argument("id")
+    sp.add_argument("--reason", required=True)
+    sp = ch.add_parser("recover", help="undo an interrupted promotion and release the lock")
+    sp.set_defaults(id=None)
     for sp in ch.choices.values():
         agent_opts(sp)
         sp.set_defaults(fn=cmd_change)

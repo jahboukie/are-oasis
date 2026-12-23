@@ -20,6 +20,7 @@ class Oasis:
         self._sandbox = None
         self._changesets = None
         self._gate = None
+        self._promoter = None
 
     @property
     def runtimes(self):
@@ -47,6 +48,15 @@ class Oasis:
 
             self._gate = Gate(self.ledger, self.changesets)
         return self._gate
+
+    @property
+    def promoter(self):
+        """Promotion, approval (L6 stub), rollback and crash recovery (L2)."""
+        if self._promoter is None:
+            from .exec.promote import Promoter
+
+            self._promoter = Promoter(self.ledger, self.changesets, self.gate)
+        return self._promoter
 
     @property
     def sandbox(self):

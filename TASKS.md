@@ -6,7 +6,7 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 — L2 Execution Engine (sandbox, overlay & changeset, gate done; next: promotion).**
+**Current phase: 2 — L2 Execution Engine (sandbox, changeset, gate, promotion done; next: dogfood switch-over).**
 Last updated: 2026-12-23 by Wayfinder (on top of commit `8b93856` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
@@ -163,15 +163,21 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       regressions, cached base, 1 min]
 
 ### Promotion — `src/oasis/exec/promote.py`
-- [ ] Atomic apply (backup → write temp → rename), rollback on failure, `change.promote` ledger event
-- [ ] High-risk changesets go to a pending-approval state (stub for the L6 queue)
-- [ ] `oasis change rollback <id>` restores the backup, audited
+- [x] Atomic apply (backup → write temp → rename), rollback on failure, `change.promote` ledger event —
+      only the gate-accepted snapshot (repo digest must equal the gate's base digest); lock + journal written
+      before any repo write; failure/Ctrl-C restores and records `change.promote.failed`; process death →
+      `oasis change recover` [tests/test_promote.py incl. a real os._exit mid-commit; CLI run on a scratch repo]
+- [x] High-risk changesets go to a pending-approval state (stub for the L6 queue) — `change.pending_approval`
+      (CLI exit 4); `oasis change approve` only from a real console (NUL/pipes refused), not by the author,
+      with a reason and typed id → `change.approve`. Stub limit: an agent could register a second identity
+      (RBAC is Phase 6) [m_12a06841bb584002]
+- [x] `oasis change rollback <id>` restores the backup, audited — refuses if files changed since promotion
 
 ### Interfaces
 - [ ] MCP tools: `sandbox_run`, `changeset_submit`, `changeset_status`, `changeset_promote`
 - [~] CLI: `oasis exec run`, `oasis change submit|status|promote|rollback` — done: `oasis exec run`,
-      `oasis runtime fetch|install|list|verify`, `oasis change submit|show|list|materialize|score|status`;
-      missing: `oasis change promote|rollback` (need promotion)
+      `oasis runtime fetch|install|list|verify`, `oasis change submit|show|list|materialize|score|status|
+      promote|approve|rollback|recover` — all done
 - [ ] Replay covers exec/gate/promote events (state digest includes changeset projection)
 
 ### Tests (exit criteria)
@@ -180,7 +186,9 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
 - [x] Gate rejects a changeset scoring 89 %; accepts at 90 %; hard gate overrides a 100 % score
       [tests/test_gate.py: 89/100 rejected, 90/100 accepted, 100 % with a vanished baseline test rejected;
       real host runs: 9/10 accepted, 9/11 rejected]
-- [ ] Promotion atomic under simulated crash; every step in the ledger; replay still equals live
+- [x] Promotion atomic under simulated crash; every step in the ledger; replay still equals live
+      [tests/test_promote.py: injected failure + subprocess os._exit(9) mid-commit → recovered byte-for-byte;
+      submit→gate.start→gate.score→change.promote.start→change.promote; replay ok; full suite 168 passed]
 - [ ] Container fallback for native PowerShell/bash scripts — design recorded; implementation may slip to a later phase
 
 ### Dogfood switch-over
