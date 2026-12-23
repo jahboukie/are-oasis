@@ -16,6 +16,25 @@ class Oasis:
         self.identity = Identity(self.ledger)
         self.memory = MemoryEngine(self.ledger)
         self.anchorer = Anchorer(self.ledger, transport)
+        self._runtimes = None
+        self._sandbox = None
+
+    @property
+    def runtimes(self):
+        """Sandbox runtime store (L2). Imported lazily: wasmtime is the optional [sandbox] extra."""
+        if self._runtimes is None:
+            from .exec.runtimes import RuntimeStore
+
+            self._runtimes = RuntimeStore(self.ledger)
+        return self._runtimes
+
+    @property
+    def sandbox(self):
+        if self._sandbox is None:
+            from .exec.sandbox import Sandbox
+
+            self._sandbox = Sandbox(self.ledger, self.runtimes)
+        return self._sandbox
 
     def enter(self, name: str, **kw) -> Session:
         return self.identity.enter(name, **kw)

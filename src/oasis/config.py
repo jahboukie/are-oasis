@@ -28,9 +28,14 @@ class Config:
     anchor_every_seconds: int = 600
     # Hook payloads larger than this are stored as hash + head only.
     max_payload_bytes: int = 256 * 1024
+    # Where sandbox runtimes are installed; default OASIS_HOME/runtimes. Several instances
+    # (e.g. test homes) may share one, because every load re-verifies the pinned hashes.
+    runtimes_root: Path | None = None
 
     def __post_init__(self) -> None:
         self.home = Path(self.home)
+        if self.runtimes_root is not None:
+            self.runtimes_root = Path(self.runtimes_root)
 
     @property
     def ledger_path(self) -> Path:
@@ -47,6 +52,14 @@ class Config:
     @property
     def anchors_dir(self) -> Path:
         return self.home / "anchors"
+
+    @property
+    def runtimes_dir(self) -> Path:
+        return self.runtimes_root or self.home / "runtimes"
+
+    @property
+    def overlays_dir(self) -> Path:
+        return self.home / "overlays"
 
     def ensure_dirs(self) -> None:
         for d in (self.home, self.keys_dir, self.anchors_dir):
@@ -72,4 +85,6 @@ def load_config(home: str | os.PathLike | None = None) -> Config:
         cfg.anchor_every_entries = int(n)
     if s := os.environ.get("OASIS_ANCHOR_EVERY_SECONDS"):
         cfg.anchor_every_seconds = int(s)
+    if r := os.environ.get("OASIS_RUNTIMES_DIR"):
+        cfg.runtimes_root = Path(r)
     return cfg

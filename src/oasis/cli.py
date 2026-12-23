@@ -119,6 +119,32 @@ def cmd_audit(args):
             _print(export_bundle(rt.ledger, args.out))
 
 
+def cmd_runtime(args):
+    with _rt(args) as rt:
+        s = _session(rt, args)  # every runtime command is attributed to an agent
+        c = args.runtime_cmd
+        if c == "fetch":
+            _print(rt.runtimes.fetch(s, args.name))
+        elif c == "list":
+            _print(rt.runtimes.list())
+        elif c == "verify":
+            _print(rt.runtimes.verify(s, args.name))
+        elif c == "install":
+            _print(rt.runtimes.install(s, args.archive, args.name))
+
+
+def cmd_exec(args):
+    from .exec.sandbox import Limits
+
+    with _rt(args) as rt:
+        s = _session(rt, args)
+        limits = Limits(fuel=args.fuel, timeout_s=args.timeout, memory_bytes=args.memory_mb * 1024 * 1024)
+        res = rt.sandbox.run(s, args.work, code=args.code, script=args.script, args=args.args,
+                             limits=limits, runtime=args.runtime, purpose=args.purpose)
+        _print(res.to_dict())
+        sys.exit(0 if res.ok else 2)
+
+
 def cmd_hook(args):
     from .hooks import main as hook_main
 
@@ -216,6 +242,33 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("out")
     for sp in au.choices.values():
         sp.set_defaults(fn=cmd_audit)
+
+    from .exec.runtimes import DEFAULT_RUNTIME
+
+    ru = sub.add_parser("runtime", help="sandbox runtimes (pinned CPython WASI builds)").add_subparsers(
+        dest="runtime_cmd", required=True)
+    for name in ("fetch", "install", "list", "verify"):
+        sp = ru.add_parser(name)
+        sp.add_argument("--name", default=DEFAULT_RUNTIME)
+        if name == "install":
+            sp.add_argument("--archive", help="local archive (default: download into the cache)")
+        agent_opts(sp)
+        sp.set_defaults(fn=cmd_runtime)
+
+    ex = sub.add_parser("exec", help="sandboxed execution (L2)").add_subparsers(dest="exec_cmd", required=True)
+    sp = ex.add_parser("run", help="run Python in the WASM sandbox; every run is audited")
+    sp.add_argument("--work", required=True, help="host directory mounted read-write at /work")
+    g = sp.add_mutually_exclusive_group(required=True)
+    g.add_argument("-c", "--code", help="program text (python -c)")
+    g.add_argument("--script", help="script path relative to --work")
+    sp.add_argument("args", nargs="*", help="arguments passed to the program")
+    sp.add_argument("--fuel", type=int, default=2_000_000_000)
+    sp.add_argument("--timeout", type=float, default=10.0, help="wall-clock seconds")
+    sp.add_argument("--memory-mb", type=int, default=256)
+    sp.add_argument("--runtime", default=DEFAULT_RUNTIME)
+    sp.add_argument("--purpose", help="why this run is happening (recorded)")
+    agent_opts(sp)
+    sp.set_defaults(fn=cmd_exec)
 
     sp = sub.add_parser("hook", help="Claude Code hook entry point (reads hook JSON on stdin)")
     sp.add_argument("event", choices=["session-start", "prompt", "post-tool", "session-end"])

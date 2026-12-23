@@ -33,3 +33,19 @@ def rt(cfg, tsa):
 @pytest.fixture
 def agent(rt):
     return rt.enter("Tester", model="test-model")
+
+
+@pytest.fixture(scope="session")
+def wasi_install(tmp_path_factory):
+    """The pinned CPython WASI runtime, installed once per test session into a shared
+    runtimes root by an agent of a throwaway instance. Skips if the archive is not cached."""
+    from oasis.exec import runtimes
+
+    archive = runtimes.cached_archive()
+    if archive is None:
+        pytest.skip("CPython WASI runtime not in the download cache; run `oasis runtime fetch`")
+    root = tmp_path_factory.mktemp("runtimes")
+    home = tmp_path_factory.mktemp("installer") / ".oasis"
+    with Oasis(cfg=Config(home=home, tsa_urls=["http://fake-tsa.test"], runtimes_root=root)) as o:
+        result = o.runtimes.install(o.enter("Installer"), archive)
+    return {"root": root, "home": home, "archive": archive, "result": result}

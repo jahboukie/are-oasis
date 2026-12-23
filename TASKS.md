@@ -6,8 +6,8 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 — L2 Execution Engine (decisions settled and runtime verified; next: sandbox.py).**
-Last updated: 2026-12-22 by Wayfinder (on top of commit `fd96af1` on `main`, https://github.com/jahboukie/are-oasis).
+**Current phase: 2 — L2 Execution Engine (sandbox done; next: overlay & changeset).**
+Last updated: 2026-12-23 by Wayfinder (on top of commit `8b93856` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -102,10 +102,21 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       — decided: full `tests/` always; edits to existing tests, `src/oasis/exec/**`, `gate.toml`, CLAUDE.md,
       PLAN.md → high-risk; rules in checked-in `gate.toml` [m_72691ac1826e466f]
 
-### Sandbox — `src/oasis/exec/sandbox.py`
-- [ ] wasmtime engine with fuel limit, epoch interruption (wall-clock timeout), memory cap (store limits)
-- [ ] WASI config: only the overlay dir preopened, no network, stdout/stderr captured, env scrubbed
-- [ ] Every run is a ledger event (`exec.run`: who, what, limits, exit status, output hashes)
+### Sandbox — `src/oasis/exec/sandbox.py`, `src/oasis/exec/runtimes.py`
+- [x] Runtime install: pinned archive/wasm/tree hashes in code, safe extraction, audited `runtime.install`,
+      full re-verify on first load, on stat-fingerprint change and at least every 60 s; python.wasm hashed
+      from the bytes that get compiled. Guarantee stated in runtimes.py: a same-size edit with restored
+      timestamps can go unnoticed for at most 60 s. Broken installs are quarantined (`runtime.quarantine`)
+      and replaced; concurrent installs reuse the winner; `runtime.fetch`/`runtime.verify` audited; fetch
+      has a 60 s socket timeout [tests/test_runtimes.py; live install seq 175]
+- [x] wasmtime engine with fuel limit, epoch interruption (wall-clock timeout), memory cap (store limits)
+      — shared engine + 10 ms epoch ticker, per-run deadlines [tests/test_sandbox.py: fuel/timeout/memory/concurrent]
+- [x] WASI config: only the work dir (rw) + runtime stdlib (ro) preopened, no network, stdout/stderr captured
+      in memory (capped, hashed in full), env scrubbed [tests/test_sandbox.py]
+- [x] Every run is a ledger event: `exec.start` before, `exec.run` after (status, exit, trap code / exception
+      type, fuel, sizes in attrs; argv, outputs, output hashes and error/trap messages in the salted payload);
+      host errors and interrupts (Ctrl-C → `interrupted`) still close the run [live CLI runs seq 177–188;
+      tests/test_sandbox.py; m_9dcf4876f55a41c1]
 
 ### Overlay & Changeset — `src/oasis/exec/overlay.py`, `changeset.py`
 - [ ] Copy-on-write overlay of the targeted files; real files untouched
@@ -124,11 +135,13 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
 
 ### Interfaces
 - [ ] MCP tools: `sandbox_run`, `changeset_submit`, `changeset_status`, `changeset_promote`
-- [ ] CLI: `oasis exec run`, `oasis change submit|status|promote|rollback`
+- [~] CLI: `oasis exec run`, `oasis change submit|status|promote|rollback` — done: `oasis exec run`,
+      `oasis runtime fetch|install|list|verify`; missing: `oasis change ...`
 - [ ] Replay covers exec/gate/promote events (state digest includes changeset projection)
 
 ### Tests (exit criteria)
-- [ ] Escape attempts blocked: read outside preopen, path traversal, symlink escape, network, fuel bomb, memory bomb, infinite loop
+- [x] Escape attempts blocked: read outside preopen, path traversal, symlink escape, network, fuel bomb, memory bomb, infinite loop
+      [tests/test_sandbox.py — also junction escape and writes to read-only /lib; 95 passed in ~90 s after review fixes]
 - [ ] Gate rejects a changeset scoring 89 %; accepts at 90 %; hard gate overrides a 100 % score
 - [ ] Promotion atomic under simulated crash; every step in the ledger; replay still equals live
 - [ ] Container fallback for native PowerShell/bash scripts — design recorded; implementation may slip to a later phase

@@ -15,7 +15,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
-sandbox = ["wasmtime>=20"]
+# sandbox.py needs WasiConfig.stdout_custom/stderr_custom, preopen_dir(path, guest, fs_mutable)
+# and TrapCode.OUT_OF_FUEL; tested on 51.0.0 only, and wasmtime-py changes APIs across majors.
+sandbox = ["wasmtime>=51,<52"]
 
 [project.scripts]
 oasis = "oasis.cli:main"
