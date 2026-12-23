@@ -143,7 +143,7 @@ def test_same_size_edit_with_restored_mtime_is_caught_by_periodic_full_verify(wa
 def test_broken_install_is_quarantined_and_replaced(wasi_install, rt, agent, tmp_path):
     root = tmp_path / "runtimes"
     store = RuntimeStore(rt.ledger, root)
-    partial = root / runtimes.spec().archive_sha256
+    partial = store._dir(runtimes.spec())
     (partial / "lib").mkdir(parents=True)  # e.g. killed mid-way, or python.wasm deleted
     with pytest.raises(RuntimeError_, match="not installed"):
         store.get()
@@ -173,7 +173,7 @@ def test_concurrent_install_reuses_the_winner(wasi_install, rt, agent, tmp_path,
     res = store.install(agent, wasi_install["archive"])
     assert res["installed"] is False and res["reason"] == "installed concurrently"
     assert rt.ledger.head().seq == head
-    assert not list(root.glob(".tmp-*"))
+    assert not list(root.glob(".t-*"))
 
 
 def test_runtime_cli_requires_an_agent(tmp_path, monkeypatch):
@@ -183,3 +183,44 @@ def test_runtime_cli_requires_an_agent(tmp_path, monkeypatch):
     for cmd in ("fetch", "list", "verify", "install"):
         with pytest.raises(SystemExit, match="--agent"):
             main(["--home", str(tmp_path / ".oasis"), "runtime", cmd])
+
+
+def test_longest_entry_pin_matches_the_archive(wasi_install):
+    with zipfile.ZipFile(wasi_install["archive"]) as zf:
+        longest = max(len(i.filename) for i in zf.infolist())
+    assert runtimes.LONGEST_ENTRY[runtimes.DEFAULT_RUNTIME] == longest
+
+
+def test_too_deep_runtimes_dir_is_refused_up_front(wasi_install, rt, agent, tmp_path, monkeypatch):
+    monkeypatch.setattr(runtimes, "_long_paths_enabled", lambda: False)
+    deep = tmp_path / ("d" * 200)
+    store = RuntimeStore(rt.ledger, deep)
+    head = rt.ledger.head().seq
+    with pytest.raises(RuntimeError_, match="too deep.*OASIS_RUNTIMES_DIR"):
+        store.install(agent, wasi_install["archive"])
+    assert rt.ledger.head().seq == head and not deep.exists()
+    runtimes.check_path_length(tmp_path / "short")  # a short root passes
+    monkeypatch.setattr(runtimes, "_long_paths_enabled", lambda: True)
+    runtimes.check_path_length(deep)  # with long paths enabled, depth is not limited
+
+
+def test_legacy_directory_name_is_migrated(wasi_install, rt, agent):
+    import os
+
+    store = RuntimeStore(rt.ledger, wasi_install["root"])
+    s = runtimes.spec()
+    final, legacy = store._dir(s), store._legacy_dir(s)
+    os.replace(final, legacy)  # simulate an install made before the short names
+    try:
+        with pytest.raises(RuntimeError_, match="not installed"):
+            store.get()
+        res = store.install(agent, wasi_install["archive"])
+        assert res["installed"] is False and res["reason"].startswith("migrated")
+        m = rt.ledger.tail(5, None, "runtime.migrate")
+        assert len(m) == 1 and m[0].attrs["from"] == legacy.name and m[0].attrs["to"] == final.name
+        assert final.is_dir() and not legacy.exists()
+        assert store.install(agent, wasi_install["archive"])["reason"] == "already installed"
+    finally:
+        if legacy.exists() and not final.exists():
+            os.replace(legacy, final)
+    store.get(reverify=True)

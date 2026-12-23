@@ -109,6 +109,10 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       timestamps can go unnoticed for at most 60 s. Broken installs are quarantined (`runtime.quarantine`)
       and replaced; concurrent installs reuse the winner; `runtime.fetch`/`runtime.verify` audited; fetch
       has a 60 s socket timeout [tests/test_runtimes.py; live install seq 175]
+- [x] Windows MAX_PATH: runtime dirs are `<sha256[:16]>` (temp `.t-*`, quarantine `.q-*`), so the folder holding
+      `.oasis` may be ~150 chars instead of ~86; deeper roots are refused up front with a clear message
+      (`OASIS_RUNTIMES_DIR` overrides); legacy full-hash installs are moved by `install` (`runtime.migrate`)
+      [tests/test_runtimes.py; live migrate seq 292; CLI refusal at a 182-char root]
 - [x] wasmtime engine with fuel limit, epoch interruption (wall-clock timeout), memory cap (store limits)
       — shared engine + 10 ms epoch ticker, per-run deadlines [tests/test_sandbox.py: fuel/timeout/memory/concurrent]
 - [x] WASI config: only the work dir (rw) + runtime stdlib (ro) preopened, no network, stdout/stderr captured
@@ -117,6 +121,17 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       type, fuel, sizes in attrs; argv, outputs, output hashes and error/trap messages in the salted payload);
       host errors and interrupts (Ctrl-C → `interrupted`) still close the run [live CLI runs seq 177–188;
       tests/test_sandbox.py; m_9dcf4876f55a41c1]
+
+### Phase 2 follow-ups (non-blocking, found while verifying the sandbox — m_1a2d48f1ef1b45d6)
+- [ ] Ctrl-C during a run only takes effect at the run's timeout/fuel limit (the wasm call doesn't check
+      Python signals; Ctrl-C at 0.5 s surfaced at 3.2 s with `timeout_s=3`) → SIGINT handler that ends the
+      store's epoch deadline
+- [ ] Two processes opening a brand-new OASIS home at once can fail with `database is locked`
+      (ledger `connect()` / genesis, Phase 1 code); an existing home is fine
+- [ ] Quarantined runtime installs (`.q-*`, ~76 MB each) are kept forever → audited `oasis runtime prune`
+- [ ] Test suite ~70 s (was ~10 s before L2): each real runtime install costs ~10 s (cold hashing) →
+      consider a persistent per-user test runtime
+- [ ] Default fuel 2e9 is tight for odd calls (`os.listdir('/')` alone ≈ 2.1e9) → revisit with gate workloads
 
 ### Overlay & Changeset — `src/oasis/exec/overlay.py`, `changeset.py`
 - [ ] Copy-on-write overlay of the targeted files; real files untouched
@@ -141,7 +156,7 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
 
 ### Tests (exit criteria)
 - [x] Escape attempts blocked: read outside preopen, path traversal, symlink escape, network, fuel bomb, memory bomb, infinite loop
-      [tests/test_sandbox.py — also junction escape and writes to read-only /lib; 95 passed in ~90 s after review fixes]
+      [tests/test_sandbox.py — also junction escape and writes to read-only /lib; full suite 98 passed in ~70 s]
 - [ ] Gate rejects a changeset scoring 89 %; accepts at 90 %; hard gate overrides a 100 % score
 - [ ] Promotion atomic under simulated crash; every step in the ledger; replay still equals live
 - [ ] Container fallback for native PowerShell/bash scripts — design recorded; implementation may slip to a later phase

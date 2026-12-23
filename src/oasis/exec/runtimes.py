@@ -1,4 +1,4 @@
-"""Sandbox runtimes: pinned CPython WASI builds, installed into OASIS_HOME/runtimes/<sha256>/.
+"""Sandbox runtimes: pinned CPython WASI builds, installed into OASIS_HOME/runtimes/<sha256[:16]>/.
 
 A runtime is trusted only through hashes pinned in this file:
   * the release archive's sha256 (checked on download and on install), and
@@ -14,8 +14,10 @@ What is checked when, and the guarantee that gives:
     runtimes directory, who could equally edit OASIS itself) can go unnoticed for at most that
     window. Any other added, removed or changed file is refused, not run.
 
-Runtimes never live in git. Fetching, installing, verifying and quarantining a broken install
-are audited events (`runtime.fetch`, `runtime.install`, `runtime.verify`, `runtime.quarantine`).
+Runtimes never live in git. Fetching, installing, verifying, quarantining a broken install and
+moving a legacy-named install are audited events (`runtime.fetch`, `runtime.install`,
+`runtime.verify`, `runtime.quarantine`, `runtime.migrate`). On Windows without long paths, an
+install whose deepest file would exceed MAX_PATH is refused up front with a clear message.
 See OASIS memory m_64220b71f7ff4c79 for why this build was chosen.
 """
 
@@ -120,6 +122,39 @@ FETCH_TIMEOUT_S = 60.0  # per socket operation: a stalled download fails instead
 # runtime dir -> (verified runtime, stat fingerprint, monotonic time of the full verification)
 _VERIFIED: dict[str, tuple["InstalledRuntime", str, float]] = {}
 
+# Directory names are kept short because Windows refuses paths over 259 characters unless long
+# paths are enabled, and the runtime's deepest file is ~91 characters below its directory.
+# Identity is still the full pinned hashes, which are checked on every load.
+DIR_HASH_CHARS = 16
+MAX_PATH_WINDOWS = 259
+LONGEST_ENTRY = {"cpython-3.15.3": 91}  # longest path inside the archive, chars
+
+
+def _long_paths_enabled() -> bool:
+    if os.name != "nt":
+        return True
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\FileSystem") as k:
+            return winreg.QueryValueEx(k, "LongPathsEnabled")[0] == 1
+    except OSError:
+        return False
+
+
+def check_path_length(root: Path, name: str = DEFAULT_RUNTIME) -> None:
+    """Refuse up front, with a usable message, if the runtime would not fit under MAX_PATH."""
+    if _long_paths_enabled():
+        return
+    longest = len(str(Path(root).resolve())) + 1 + DIR_HASH_CHARS + 1 + LONGEST_ENTRY.get(name, 100)
+    if longest > MAX_PATH_WINDOWS:
+        raise RuntimeError_(
+            f"the runtimes directory {Path(root).resolve()} is too deep: the runtime's longest file "
+            f"would need a {longest}-character path, and Windows allows {MAX_PATH_WINDOWS} unless long "
+            "paths are enabled. Use a shorter OASIS home, set OASIS_RUNTIMES_DIR to a shorter "
+            "directory, or enable Windows long paths (LongPathsEnabled=1)."
+        )
+
 
 def cache_dir() -> Path:
     """Per-user download cache shared by all OASIS instances ($OASIS_CACHE overrides)."""
@@ -210,7 +245,29 @@ class RuntimeStore:
         self.root = Path(root or ledger.cfg.runtimes_dir)
 
     def _dir(self, s: RuntimeSpec) -> Path:
+        return self.root / s.archive_sha256[:DIR_HASH_CHARS]
+
+    def _legacy_dir(self, s: RuntimeSpec) -> Path:
+        """Directory name used before 2026-12-23 (full 64-char hash), migrated by install()."""
         return self.root / s.archive_sha256
+
+    def _migrate_legacy(self, session: Session, name: str) -> bool:
+        """Move a legacy-named install to the short name (audited). It is then fully verified
+        like any existing install, so a damaged legacy tree is quarantined and replaced."""
+        s = spec(name)
+        legacy, final = self._legacy_dir(s), self._dir(s)
+        if final.exists() or not legacy.is_dir():
+            return False
+        os.replace(legacy, final)
+        _VERIFIED.pop(str(legacy.resolve()), None)
+        self.ledger.append(
+            session.signer,
+            "runtime.migrate",
+            attrs={"runtime": name, "archive_sha256": s.archive_sha256,
+                   "from": legacy.name, "to": final.name},
+            session_id=session.session_id,
+        )
+        return True
 
     def installed(self, name: str = DEFAULT_RUNTIME) -> bool:
         return (self._dir(spec(name)) / "python.wasm").is_file()
@@ -248,7 +305,7 @@ class RuntimeStore:
     def _quarantine(self, session: Session, name: str, final: Path, reason: str) -> Path:
         """Move a broken install aside (kept for inspection, never loaded) and record it."""
         s = spec(name)
-        dest = self.root / f".quarantine-{s.archive_sha256[:12]}-{uuid.uuid4().hex[:8]}"
+        dest = self.root / f".q-{uuid.uuid4().hex[:8]}"  # short: keeps nested paths under MAX_PATH
         os.replace(final, dest)
         _VERIFIED.pop(str(final.resolve()), None)
         self.ledger.append(
@@ -266,13 +323,16 @@ class RuntimeStore:
         partial or damaged one is quarantined (moved aside, audited) and replaced."""
         s = spec(name)
         final = self._dir(s)
+        migrated = self._migrate_legacy(session, name)
         broken: str | None = None
         if final.exists():
             try:
                 rt = self.get(name, reverify=True)
-                return {"installed": False, "reason": "already installed", **rt.to_dict()}
+                reason = "migrated from the legacy directory name" if migrated else "already installed"
+                return {"installed": False, "reason": reason, **rt.to_dict()}
             except RuntimeError_ as exc:
                 broken = str(exc)
+        check_path_length(self.root, name)
         downloaded = archive is None and cached_archive(name) is None
         archive = Path(archive) if archive else fetch(name)
         got = file_sha256(archive)
@@ -280,7 +340,7 @@ class RuntimeStore:
             raise RuntimeError_(f"archive sha256 {got} does not match pin {s.archive_sha256} for {name}")
 
         self.root.mkdir(parents=True, exist_ok=True)
-        tmp = self.root / f".tmp-{uuid.uuid4().hex}"
+        tmp = self.root / f".t-{uuid.uuid4().hex[:8]}"  # not longer than the final name
         try:
             with zipfile.ZipFile(archive) as zf:
                 _safe_extract(zf, tmp)
