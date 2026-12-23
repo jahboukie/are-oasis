@@ -6,7 +6,7 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 — L2 Execution Engine (sandbox done; next: overlay & changeset).**
+**Current phase: 2 — L2 Execution Engine (sandbox, overlay & changeset done; next: gate).**
 Last updated: 2026-12-23 by Wayfinder (on top of commit `8b93856` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
@@ -133,10 +133,21 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       consider a persistent per-user test runtime
 - [ ] Default fuel 2e9 is tight for odd calls (`os.listdir('/')` alone ≈ 2.1e9) → revisit with gate workloads
 
-### Overlay & Changeset — `src/oasis/exec/overlay.py`, `changeset.py`
-- [ ] Copy-on-write overlay of the targeted files; real files untouched
-- [ ] Changeset model: author agent, file changes, agent-written tests, risk flag
-- [ ] Path safety: reject `..`, absolute paths, symlinks out of the overlay, writes to `.oasis/`
+### Overlay & Changeset — `src/oasis/exec/overlay.py`, `changeset.py`, `paths.py`, `gate.toml`
+- [x] Copy-on-write overlay of the targeted files; real files untouched — `.oasis/overlays/<id>/` holds only
+      the new contents (content-addressed blobs) + a manifest whose sha256 is in the ledger; `materialize`
+      builds snapshot + changes elsewhere, re-checking base, blob and manifest hashes; partial trees removed
+      [tests/test_changeset.py; live c_f8915141c95e4d9f materialized: 50 files, real repo unchanged]
+- [x] Changeset model: author agent, file changes, agent-written tests, risk flag — full-file changes with
+      base/new sha256; stale, no-op and oversized changes refused; risk from the REAL repo's `gate.toml`
+      (a changeset cannot weaken its own rules); `change.submit` + `change.materialize` audited, paths and
+      unified diff in the payload only [tests/test_changeset.py; m_dda453e57df8429f]
+- [x] Path safety: reject `..`, absolute paths, symlinks out of the overlay, writes to `.oasis/` — also `.git`,
+      `.venv`, drive letters, backslashes, Windows device names / trailing dots / ADS, case-insensitive
+      duplicates, symlinks and junctions anywhere along the path [tests/test_changeset.py: 20 bad paths]
+- Gate prerequisite found while dogfooding: tests in a materialized tree import the REAL `src/` (editable
+  install) unless `PYTHONPATH=<tree>/src`; the host runner must set it and assert `oasis.__file__` is in the
+  tree [m_311a7c83d9094309; full suite passed in the copy with it: 141 in ~80 s]
 
 ### Gate — `src/oasis/exec/gate.py`
 - [ ] Score = required tests passed ÷ total, baseline tests (not written by the agent) always included
@@ -151,12 +162,13 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
 ### Interfaces
 - [ ] MCP tools: `sandbox_run`, `changeset_submit`, `changeset_status`, `changeset_promote`
 - [~] CLI: `oasis exec run`, `oasis change submit|status|promote|rollback` — done: `oasis exec run`,
-      `oasis runtime fetch|install|list|verify`; missing: `oasis change ...`
+      `oasis runtime fetch|install|list|verify`, `oasis change submit|show|list|materialize`;
+      missing: `oasis change status|promote|rollback` (need the gate and promotion)
 - [ ] Replay covers exec/gate/promote events (state digest includes changeset projection)
 
 ### Tests (exit criteria)
 - [x] Escape attempts blocked: read outside preopen, path traversal, symlink escape, network, fuel bomb, memory bomb, infinite loop
-      [tests/test_sandbox.py — also junction escape and writes to read-only /lib; full suite 98 passed in ~70 s]
+      [tests/test_sandbox.py — also junction escape and writes to read-only /lib; full suite 140 passed in ~76 s]
 - [ ] Gate rejects a changeset scoring 89 %; accepts at 90 %; hard gate overrides a 100 % score
 - [ ] Promotion atomic under simulated crash; every step in the ledger; replay still equals live
 - [ ] Container fallback for native PowerShell/bash scripts — design recorded; implementation may slip to a later phase

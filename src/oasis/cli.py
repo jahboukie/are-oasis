@@ -145,6 +145,45 @@ def cmd_exec(args):
         sys.exit(0 if res.ok else 2)
 
 
+def _stage_changes(stage: str | None, deletes: list[str] | None) -> list[dict]:
+    """A staging directory mirrors repository paths: every file in it is an add or modify."""
+    from pathlib import Path
+
+    changes = []
+    if stage:
+        root = Path(stage)
+        if not root.is_dir():
+            sys.exit(f"error: --stage {stage} is not a directory")
+        for p in sorted(root.rglob("*")):
+            if p.is_file() and "__pycache__" not in p.parts:
+                changes.append({"path": p.relative_to(root).as_posix(), "content": p.read_bytes()})
+    for d in deletes or []:
+        changes.append({"path": d.replace("\\", "/"), "content": None})
+    return changes
+
+
+def cmd_change(args):
+    with _rt(args) as rt:
+        s = _session(rt, args)
+        cs = rt.changesets
+        c = args.change_cmd
+        if c == "submit":
+            changes = _stage_changes(args.stage, args.delete)
+            if not changes:
+                sys.exit("error: nothing to submit: give --stage DIR and/or --delete PATH")
+            res = cs.submit(s, changes, args.title, args.description, repo=args.repo, high_risk=args.high_risk)
+            _print(res.summary())
+        elif c == "show":
+            d = cs.get(args.id).to_dict()
+            if not args.diff:
+                d.pop("diff")
+            _print(d)
+        elif c == "list":
+            _print(cs.list(args.n))
+        elif c == "materialize":
+            _print(cs.materialize(s, args.id, args.dest))
+
+
 def cmd_hook(args):
     from .hooks import main as hook_main
 
@@ -269,6 +308,27 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--purpose", help="why this run is happening (recorded)")
     agent_opts(sp)
     sp.set_defaults(fn=cmd_exec)
+
+    ch = sub.add_parser("change", help="changesets (L2): propose, inspect and test-build changes").add_subparsers(
+        dest="change_cmd", required=True)
+    sp = ch.add_parser("submit", help="propose changes; nothing in the repository is modified")
+    sp.add_argument("--title", required=True)
+    sp.add_argument("--description")
+    sp.add_argument("--stage", help="directory mirroring repo paths; each file in it is an add or modify")
+    sp.add_argument("--delete", action="append", help="repo path to delete; repeatable")
+    sp.add_argument("--repo", help="repository root (default: the folder holding OASIS_HOME)")
+    sp.add_argument("--high-risk", action="store_true", help="ask for human approval regardless of rules")
+    sp = ch.add_parser("show")
+    sp.add_argument("id")
+    sp.add_argument("--diff", action="store_true", help="include the unified diff")
+    sp = ch.add_parser("list")
+    sp.add_argument("-n", type=int, default=50)
+    sp = ch.add_parser("materialize", help="build repository snapshot + changes in a new directory")
+    sp.add_argument("id")
+    sp.add_argument("dest")
+    for sp in ch.choices.values():
+        agent_opts(sp)
+        sp.set_defaults(fn=cmd_change)
 
     sp = sub.add_parser("hook", help="Claude Code hook entry point (reads hook JSON on stdin)")
     sp.add_argument("event", choices=["session-start", "prompt", "post-tool", "session-end"])

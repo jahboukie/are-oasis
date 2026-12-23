@@ -18,6 +18,7 @@ class Oasis:
         self.anchorer = Anchorer(self.ledger, transport)
         self._runtimes = None
         self._sandbox = None
+        self._changesets = None
 
     @property
     def runtimes(self):
@@ -27,6 +28,15 @@ class Oasis:
 
             self._runtimes = RuntimeStore(self.ledger)
         return self._runtimes
+
+    @property
+    def changesets(self):
+        """Changesets and overlays (L2). The default repository is the folder holding OASIS_HOME."""
+        if self._changesets is None:
+            from .exec.changeset import Changesets
+
+            self._changesets = Changesets(self.ledger)
+        return self._changesets
 
     @property
     def sandbox(self):

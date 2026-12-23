@@ -313,6 +313,22 @@ class Ledger:
             rows = self.conn.execute(q + " ORDER BY seq DESC LIMIT ?", (*args, n)).fetchall()
         return [_row_to_entry(r) for r in reversed(rows)]
 
+    def find(self, action: str, limit: int | None = None, **attrs: Any) -> list[Entry]:
+        """Entries with exactly this action whose attrs have these top-level values, oldest first."""
+        q, args = f"SELECT {_COLS} FROM entries WHERE action = ?", [action]
+        for k, v in attrs.items():
+            if not k.isidentifier():
+                raise LedgerError(f"invalid attribute name {k!r}")
+            q += f" AND json_extract(attrs, '$.{k}') = ?"
+            args.append(v)
+        q += " ORDER BY seq"
+        if limit is not None:
+            q += " LIMIT ?"
+            args.append(int(limit))
+        with self._lock:
+            rows = self.conn.execute(q, args).fetchall()
+        return [_row_to_entry(r) for r in rows]
+
     def payload_record(self, payload_hash: str) -> tuple[str | None, bytes | None] | None:
         with self._lock:
             r = self.conn.execute("SELECT salt, body FROM payloads WHERE hash = ?", (payload_hash,)).fetchone()

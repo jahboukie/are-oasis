@@ -1,0 +1,18 @@
+# OASIS gate rules (PLAN.md §2, L2; decision m_72691ac1826e466f).
+# Read from the real repository at submit time, never from a changeset, so a change cannot
+# relax the rules that judge it. Changing this file is itself a high-risk change.
+
+# Minimum score (required tests passed / total) for promotion.
+threshold = 0.90
+
+[baseline]
+# Run in full for every changeset, whatever it touches. Tests here that the agent did not
+# write are the baseline; new test files added by the changeset count as agent-written.
+suites = ["tests"]
+
+[high_risk]
+# Editing or deleting an EXISTING file under these paths needs human approval.
+# (Adding new files here is fine: new tests are welcome.)
+modify_existing = ["tests/**"]
+# ANY change under these paths needs human approval, even at a 100 % score.
+any_change = ["src/oasis/exec/**", "gate.toml", "CLAUDE.md", "PLAN.md"]
