@@ -6,8 +6,8 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 — L2 Execution Engine (sandbox, changeset, gate, promotion done; next: dogfood switch-over).**
-Last updated: 2026-12-23 by Wayfinder (on top of commit `8b93856` on `main`, https://github.com/jahboukie/are-oasis).
+**Current phase: 2 — L2 Execution Engine (sandbox, changeset, gate, promotion and dogfood switch-over done; next: MCP tools, replay of exec/gate/promote events).**
+Last updated: 2026-12-24 by Wayfinder (on top of commit `1e0d439` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -192,8 +192,13 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
 - [ ] Container fallback for native PowerShell/bash scripts — design recorded; implementation may slip to a later phase
 
 ### Dogfood switch-over
-- [ ] First OASIS change promoted through its own gate (record the changeset id here)
-- [ ] CLAUDE.md updated: changes to OASIS code go through `changeset_submit` → gate → promote
+- [x] First OASIS change promoted through its own gate (record the changeset id here) — `c_7c6f22a64a5c4715`
+  (adds `tests/test_gate_toml.py`): first refused for drift, re-scored accepted 169/169, promoted at ledger
+  seq 421 (op `p_7030e45ebb1b`)
+- [x] CLAUDE.md updated: changes to OASIS code go through `changeset_submit` → gate → promote — itself shipped
+  as changeset `c_443172e780bd4ed3` (high-risk): accepted 169/169 (gate.score seq 429), approved by human
+  operator `Jeremy` at seq 437, promoted at seq 442 (op `p_c0625b18602b`); `oasis audit verify` clean.
+  Until the MCP tools land, the workflow uses the `oasis change` CLI.
 
 ---
 
