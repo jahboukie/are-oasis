@@ -20,8 +20,14 @@ How a changeset is scored (decisions m_72691ac1826e466f, m_508b5da6a59f4fa6, m_3
        repo_modified        the real repository changed while the gate ran
        stale_base           the changeset no longer applies to the repository
        no_tests             nothing was collected
+       interrupted          the run was stopped (Ctrl-C, or `cancel` set, e.g. by a shutting-down
+                            MCP server); gate.score is still recorded and the error re-raised
   5. Verdict: accepted (score >= threshold and no hard failure) or rejected. Risk is carried
      through; promotion sends accepted high-risk changesets to human approval.
+
+A changeset that was promoted or rolled back is not scored again (GateError): a fresh gate.score
+would replace its lifecycle state, letting a rolled-back changeset be promoted a second time or
+stranding a promoted one so it can no longer be rolled back.
 
 Audit: `gate.start` before anything runs and `gate.score` after (also on errors), signed by the
 agent that asked for the score. attrs: changeset_id, runner, verdict, score, counts, hard failure
@@ -39,6 +45,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -58,10 +65,15 @@ _KEEP_ENV = ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PATH"
              "HOMEDRIVE", "HOMEPATH", "HOME", "LOCALAPPDATA", "APPDATA", "NUMBER_OF_PROCESSORS",
              "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL")
 TAIL = 4000
+CANCEL_POLL_S = 0.5
 
 
 class GateError(Exception):
     pass
+
+
+class GateCancelled(Exception):
+    """The run was cancelled through its `cancel` event (the runner's subprocess is killed)."""
 
 
 # ---------------------------------------------------------------------------- runners
@@ -77,10 +89,42 @@ class RunReport:
 
 
 class Runner(Protocol):
+    """Gate.score passes `cancel=` only when it was given one; a runner that supports it raises
+    GateCancelled soon after the event is set."""
     name: str
 
     def run(self, tree: Path, suites: list[str], package: str | None, workdir: Path,
-            timeout_s: float) -> RunReport: ...
+            timeout_s: float, *, cancel: threading.Event | None = None) -> RunReport: ...
+
+
+def _communicate(cmd: list[str], cwd: Path, env: dict, timeout_s: float,
+                 cancel: threading.Event | None) -> tuple[int | None, str, str, bool]:
+    """Run cmd to completion: (returncode or None, stdout, stderr, timed_out). The child is
+    killed on timeout, on cancel (GateCancelled) and on any exception here, e.g. Ctrl-C."""
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    deadline = time.monotonic() + timeout_s
+    try:
+        while True:
+            left = max(0.0, deadline - time.monotonic())
+            try:
+                out, err = proc.communicate(timeout=left if cancel is None else min(left, CANCEL_POLL_S))
+                return proc.returncode, out or "", err or "", False
+            except subprocess.TimeoutExpired:
+                if cancel is not None and cancel.is_set():
+                    raise GateCancelled("the gate run was cancelled") from None
+                if time.monotonic() >= deadline:
+                    proc.kill()
+                    out, err = proc.communicate()
+                    return None, out or "", err or "", True
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
 
 
 def parse_junit(path: Path) -> dict[str, str]:
@@ -127,40 +171,33 @@ class HostRunner:
         })
         return env
 
-    def _import_check(self, tree: Path, package: str, env: dict) -> tuple[bool, str]:
+    def _import_check(self, tree: Path, package: str, env: dict,
+                      cancel: threading.Event | None = None) -> tuple[bool, str]:
         code = f"import {package}, os; print(os.path.abspath({package}.__file__))"
-        try:
-            out = subprocess.run([self.python, "-c", code], cwd=tree, env=env, capture_output=True,
-                                 text=True, timeout=120)
-        except subprocess.TimeoutExpired:
+        rc, stdout, stderr, timed_out = _communicate([self.python, "-c", code], tree, env, 120, cancel)
+        if timed_out:
             return False, "import check timed out"
-        where = out.stdout.strip()
-        if out.returncode != 0 or not where:
-            return False, (out.stderr or out.stdout)[-TAIL:]
+        where = stdout.strip()
+        if rc != 0 or not where:
+            return False, (stderr or stdout)[-TAIL:]
         ok = Path(where).resolve().is_relative_to(tree.resolve())
         return ok, where
 
     def run(self, tree: Path, suites: list[str], package: str | None, workdir: Path,
-            timeout_s: float) -> RunReport:
+            timeout_s: float, *, cancel: threading.Event | None = None) -> RunReport:
         tree, workdir = Path(tree), Path(workdir)
         env = self._env(tree, workdir)
         t0 = time.perf_counter()
         if package:
-            ok, detail = self._import_check(tree, package, env)
+            ok, detail = self._import_check(tree, package, env, cancel)
             if not ok:
                 return RunReport({}, None, int((time.perf_counter() - t0) * 1000), import_ok=False,
                                  import_detail=detail)
         junit = workdir / f"junit-{uuid.uuid4().hex[:8]}.xml"
         cmd = [self.python, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml", str(junit),
                "--basetemp", str(workdir / "pt"), *suites]
-        try:
-            proc = subprocess.run(cmd, cwd=tree, env=env, capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=timeout_s)
-            rc, out, timed_out = proc.returncode, (proc.stdout or "") + (proc.stderr or ""), False
-        except subprocess.TimeoutExpired as exc:
-            rc, timed_out = None, True
-            out = ((exc.stdout or b"") if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode())
-            out = out.decode("utf-8", "replace")
+        rc, stdout, stderr, timed_out = _communicate(cmd, tree, env, timeout_s, cancel)
+        out = stdout + stderr
         results = parse_junit(junit) if junit.is_file() else {}
         return RunReport(results, rc, int((time.perf_counter() - t0) * 1000), timed_out,
                          output_tail=out[-TAIL:])
@@ -247,8 +284,26 @@ class Gate:
         self.changesets = changesets
         self.runner = runner or HostRunner()
 
+    def check_scorable(self, cs_id: str) -> Changeset:
+        """The changeset exists, is intact, and was never promoted or rolled back."""
+        cs = self.changesets.get(cs_id)
+        if self.ledger.find("change.rollback", changeset_id=cs_id):
+            raise GateError(f"{cs_id} was rolled back; submit a new changeset instead")
+        if self.ledger.find("change.promote", changeset_id=cs_id):
+            raise GateError(f"{cs_id} is already promoted; submit a new changeset for further changes")
+        return cs
+
+    def _run(self, tree: Path, suites: list[str], package: str | None, workdir: Path, timeout_s: float,
+             cancel: threading.Event | None) -> RunReport:
+        if cancel is None:
+            return self.runner.run(tree, suites, package, workdir, timeout_s)
+        if cancel.is_set():
+            raise GateCancelled("the gate run was cancelled")
+        return self.runner.run(tree, suites, package, workdir, timeout_s, cancel=cancel)
+
     def _baseline(self, session: Session, digest: str, suites: list[str], base_tree: Path,
-                  package: str | None, workdir: Path, timeout_s: float, fresh: bool) -> tuple[dict, int, bool, RunReport | None]:
+                  package: str | None, workdir: Path, timeout_s: float, fresh: bool,
+                  cancel: threading.Event | None = None) -> tuple[dict, int, bool, RunReport | None]:
         key = sha256_hex(canonical({"tree": digest, "suites": suites, "runner": self.runner.name,
                                     "package": package}))
         if not fresh:
@@ -256,7 +311,7 @@ class Gate:
                 p = self.ledger.payload(e)
                 if p is not None and e.attrs.get("usable"):
                     return p["results"], e.seq, True, None
-        rep = self.runner.run(base_tree, suites, package, workdir / "base-run", timeout_s)
+        rep = self._run(base_tree, suites, package, workdir / "base-run", timeout_s, cancel)
         usable = bool(rep.results) and not rep.timed_out and rep.import_ok
         e = self.ledger.append(
             session.signer, "gate.baseline",
@@ -270,8 +325,10 @@ class Gate:
         return rep.results, e.seq, False, rep
 
     def score(self, session: Session, cs_id: str, keep: bool = False, fresh_baseline: bool = False,
-              timeout_s: float | None = None) -> GateResult:
-        cs: Changeset = self.changesets.get(cs_id)
+              timeout_s: float | None = None, cancel: threading.Event | None = None) -> GateResult:
+        """Score a changeset (see the module docstring). Setting `cancel` stops the run: the runner's
+        subprocess is killed, gate.score is recorded as `interrupted`, and GateCancelled is raised."""
+        cs: Changeset = self.check_scorable(cs_id)
         repo = Path(cs.repo)
         rules, rules_source = load_rules(repo)
         suites = list(rules["baseline"]["suites"])
@@ -308,11 +365,11 @@ class Gate:
                 detail["stale_base"] = str(exc)
             if not hard:
                 base_results, base_seq, cached, base_rep = self._baseline(
-                    session, digest, suites, base_tree, package, workdir, timeout, fresh_baseline)
+                    session, digest, suites, base_tree, package, workdir, timeout, fresh_baseline, cancel)
                 if base_rep is not None and not base_rep.import_ok:
                     hard.append("wrong_code")
                     detail["base_import"] = base_rep.import_detail
-                rep = self.runner.run(change_tree, suites, package, workdir / "change-run", timeout)
+                rep = self._run(change_tree, suites, package, workdir / "change-run", timeout, cancel)
                 detail["change_output_tail"] = rep.output_tail
                 if not rep.import_ok:
                     hard.append("wrong_code")
@@ -330,6 +387,10 @@ class Gate:
                     hard.append("no_tests")
             if repo_digest(repo) != before:
                 hard.append("repo_modified")
+        except GateCancelled as exc:
+            hard.append("interrupted")
+            detail["error"] = "cancelled"
+            interrupted = exc
         except ChangesetError as exc:
             hard.append("stale_base")
             detail["error"] = str(exc)

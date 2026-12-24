@@ -17,6 +17,7 @@ import functools
 import hashlib
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -65,6 +66,10 @@ class EntityRef(BaseModel):
     type: str = Field("thing", description="e.g. person, company, invoice, file, module, concept")
 
 
+class Refused(Exception):
+    """A deliberate refusal raised in this module; its message is written for the agent."""
+
+
 def rt() -> Oasis:
     global _rt
     if _rt is None:
@@ -75,13 +80,13 @@ def rt() -> Oasis:
 def _session(session: str | None) -> Session:
     if session:
         if session not in _sessions:
-            raise ValueError(f"unknown session {session!r}; call oasis_enter")
+            raise Refused(f"unknown session {session!r}; call oasis_enter")
         return _sessions[session]
     if len(_sessions) == 1:
         return next(iter(_sessions.values()))
     if not _sessions:
-        raise ValueError("call oasis_enter(name=...) first: every action needs a named agent")
-    raise ValueError(f"several agents are in this server; pass session= one of {sorted(_sessions)}")
+        raise Refused("call oasis_enter(name=...) first: every action needs a named agent")
+    raise Refused(f"several agents are in this server; pass session= one of {sorted(_sessions)}")
 
 
 def _maybe_anchor() -> None:
@@ -109,10 +114,16 @@ def _dump(items: list[BaseModel] | None) -> list[dict] | None:
     return None if items is None else [i.model_dump(exclude_none=True) for i in items]
 
 
-def _is_refusal(exc: Exception) -> bool:
-    """OASIS's own errors (and ValueError) are deliberate refusals whose reason the agent needs;
-    anything else is a crash, and MCPServer keeps a crash's text on the server."""
-    return isinstance(exc, ValueError) or type(exc).__module__.split(".")[0] == "oasis"
+def _is_refusal(exc: BaseException) -> bool:
+    """Refused, and the exception classes OASIS itself defines (IdentityError, PathError,
+    ChangesetError, GateError, PromotionError, SandboxError, ...), are deliberate refusals whose
+    reason the agent needs. Anything else is a crash, including ValueErrors raised by Python or a
+    library (UnicodeDecodeError, JSONDecodeError, ...), and MCPServer keeps a crash's text on the
+    server. (isinstance, not the module name: run as `-m oasis.mcp_server` this module is __main__.)"""
+    if isinstance(exc, Refused):
+        return True
+    mod = type(exc).__module__
+    return mod == "oasis" or mod.startswith("oasis.")
 
 
 def _refusing(fn):
@@ -254,8 +265,12 @@ def audit_tail(n: int = 20, agent: str | None = None, action: str | None = None)
 # ---------------------------------------------------------------------------- L2: sandbox
 MAX_SEED_FILES = 100
 MAX_SEED_BYTES = 4 * 1024 * 1024
-MAX_READBACK_BYTES = 256 * 1024
+MAX_READBACK_BYTES = 256 * 1024     # text content returned, in total
+MAX_HASH_BYTES = 256 * 1024 * 1024  # bytes hashed for files too large to return, in total
+MAX_OUTPUT_FILES = 200              # entries listed in a result
+MAX_WALK_ENTRIES = 10_000           # names looked at in /work before the listing gives up
 MAX_DIFF_CHARS = 64 * 1024
+_CHUNK = 1024 * 1024
 
 
 class SeedFile(BaseModel):
@@ -263,37 +278,138 @@ class SeedFile(BaseModel):
     content: str
 
 
-def _collect_outputs(work: Path, seeded: dict[str, str]) -> list[dict]:
-    """Files the guest created or changed in /work. Links are never followed: the guest may have
-    planted a symlink to a host path."""
+class _Outputs(list):
+    """The listed files; `truncated` is True when a limit cut the listing short."""
+    truncated = False
+
+
+def _sha256_file(f: Path) -> str:
+    h = hashlib.sha256()
+    with open(f, "rb") as fh:
+        while chunk := fh.read(_CHUNK):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _collect_outputs(work: Path, seeded: dict[str, str]) -> _Outputs:
+    """Files the guest created or changed in /work, sorted by path. Links (to files or folders)
+    are listed as {path, link: true} and never followed: the guest may have planted a symlink to a
+    host path. /work has no filesystem quota, so everything here is bounded: a file is read whole
+    only if it fits what is left of the read-back budget, otherwise it is hashed in chunks (while
+    the hash budget lasts), and the walk stops at MAX_WALK_ENTRIES names or MAX_OUTPUT_FILES
+    entries, setting `truncated`."""
     from .exec.paths import is_link
 
-    out, budget = [], MAX_READBACK_BYTES
-    for dirpath, dirnames, filenames in os.walk(work, followlinks=False):
-        d = Path(dirpath)
-        dirnames[:] = sorted(n for n in dirnames if not is_link(d / n))
-        for name in sorted(filenames):
-            f = d / name
+    out = _Outputs()
+    budget, hash_budget, seen = MAX_READBACK_BYTES, MAX_HASH_BYTES, 0
+    stack = [work]
+    while stack and not out.truncated:
+        d = stack.pop()
+        entries = []
+        with os.scandir(d) as it:
+            for e in it:
+                seen += 1
+                if seen > MAX_WALK_ENTRIES:
+                    out.truncated = True
+                    break
+                entries.append(e)
+        subdirs = []
+        for e in sorted(entries, key=lambda e: e.name):
+            if len(out) >= MAX_OUTPUT_FILES:
+                out.truncated = True
+                break
+            f = Path(e.path)
             rel = f.relative_to(work).as_posix()
             if is_link(f):
                 out.append({"path": rel, "link": True})
                 continue
-            data = f.read_bytes()
-            sha = hashlib.sha256(data).hexdigest()
-            if seeded.get(rel) == sha:
+            st = f.lstat()
+            if stat.S_ISDIR(st.st_mode):
+                subdirs.append(f)
                 continue
-            item: dict[str, Any] = {"path": rel, "size": len(data), "sha256": sha}
-            try:
-                text = data.decode("utf-8")
-            except UnicodeDecodeError:
-                item["binary"] = True
-            else:
-                if len(data) <= budget:
-                    item["content"] = text
-                    budget -= len(data)
+            if not stat.S_ISREG(st.st_mode):
+                out.append({"path": rel, "special": True})
+                continue
+            size = st.st_size
+            item: dict[str, Any] = {"path": rel, "size": size}
+            if size <= budget:
+                data = f.read_bytes()
+                sha = hashlib.sha256(data).hexdigest()
+                if seeded.get(rel) == sha:
+                    continue
+                item["sha256"] = sha
+                try:
+                    item["content"] = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    item["binary"] = True
                 else:
-                    item["content_omitted"] = "over the read-back budget"
+                    budget -= len(data)
+            else:
+                if size <= hash_budget:
+                    hash_budget -= size
+                    item["sha256"] = sha = _sha256_file(f)
+                    if seeded.get(rel) == sha:
+                        continue
+                else:
+                    item["hash_omitted"] = "over the hash budget"
+                item["content_omitted"] = "over the read-back budget"
             out.append(item)
+        stack.extend(reversed(subdirs))
+    out.sort(key=lambda i: i["path"])
+    return out
+
+
+def _limits(fuel: int | None, timeout_s: float, memory_mb: int):
+    """Sandbox limits from the tool arguments; out-of-range values are refused (SandboxError),
+    and only an omitted fuel takes the default (0 is refused, not replaced)."""
+    from .exec.sandbox import Limits
+
+    return Limits(fuel=Limits.fuel if fuel is None else fuel, timeout_s=timeout_s,
+                  memory_bytes=memory_mb * 1024 * 1024).validate()
+
+
+def _seed(work: Path, seeds: list[SeedFile]) -> dict[str, str]:
+    """Write the seed files into /work; returns {path: sha256}. Refuses bad paths, duplicates
+    (case-insensitive), a path that is both a file and a folder of another seed, and oversize input."""
+    from .exec.paths import PathError, safe_relpath
+
+    if len(seeds) > MAX_SEED_FILES:
+        raise Refused(f"at most {MAX_SEED_FILES} seed files")
+    seeded: dict[str, str] = {}
+    files: set[str] = set()
+    dirs: set[str] = set()
+    total = 0
+    for f in seeds:
+        try:
+            rel = safe_relpath(f.path)
+        except PathError as exc:
+            raise Refused(f"seed file: {exc}") from exc
+        key = rel.casefold()
+        parts = key.split("/")
+        parents = {"/".join(parts[:i]) for i in range(1, len(parts))}
+        if key in files:
+            raise Refused(f"seed file {rel!r} given twice")
+        if key in dirs or parents & files:
+            raise Refused(f"seed file {rel!r} clashes with another seed: one path would be both a file "
+                          "and a folder")
+        files.add(key)
+        dirs |= parents
+        data = f.content.encode("utf-8")
+        total += len(data)
+        if total > MAX_SEED_BYTES:
+            raise Refused(f"seed files larger than {MAX_SEED_BYTES} bytes in total")
+        (work / rel).parent.mkdir(parents=True, exist_ok=True)
+        (work / rel).write_bytes(data)
+        seeded[rel] = hashlib.sha256(data).hexdigest()
+    return seeded
+
+
+def _public_result(res) -> dict:
+    """The RunResult for the agent. `detail` is kept for guest traps only: for host-side errors it
+    is host exception text that may hold host paths, and it stays in the ledger payload."""
+    out = res.to_dict()
+    if out.get("detail") is not None and out.get("status") != "trap":
+        out["detail"] = "host-side error; the details are in the audit ledger (exec.run payload)"
     return out
 
 
@@ -314,38 +430,20 @@ def sandbox_run(
     environment. /work is a fresh temporary folder seeded with `files` and deleted afterwards.
     Give exactly one of `code` (python -c) or `script` (a path among `files`), plus optional `args`.
     Returns status, exit code, fuel used, stdout/stderr and the files the run created or changed
-    in /work (text content included up to 256 KiB in total). Both ends are in the audit ledger."""
-    from .exec.paths import PathError, safe_relpath
-    from .exec.sandbox import Limits
-
+    in /work (text content included up to 256 KiB in total; at most 200 entries, with
+    files_truncated set when the listing was cut short). Both ends are in the audit ledger."""
     with _lock:
         s = _session(session)
         sandbox = rt().sandbox
-    seeds = files or []
-    if len(seeds) > MAX_SEED_FILES:
-        raise ValueError(f"at most {MAX_SEED_FILES} seed files")
-    limits = Limits(fuel=fuel or Limits.fuel, timeout_s=timeout_s, memory_bytes=memory_mb * 1024 * 1024)
+    limits = _limits(fuel, timeout_s, memory_mb)
     work = Path(tempfile.mkdtemp(prefix="oasis-sbx-"))
     try:
-        seeded: dict[str, str] = {}
-        total = 0
-        for f in seeds:
-            try:
-                rel = safe_relpath(f.path)
-            except PathError as exc:
-                raise ValueError(f"seed file: {exc}") from exc
-            if rel.casefold() in {k.casefold() for k in seeded}:
-                raise ValueError(f"seed file {rel!r} given twice")
-            data = f.content.encode("utf-8")
-            total += len(data)
-            if total > MAX_SEED_BYTES:
-                raise ValueError(f"seed files larger than {MAX_SEED_BYTES} bytes in total")
-            (work / rel).parent.mkdir(parents=True, exist_ok=True)
-            (work / rel).write_bytes(data)
-            seeded[rel] = hashlib.sha256(data).hexdigest()
+        seeded = _seed(work, files or [])
         res = sandbox.run(s, work, code=code, script=script, args=args or (), limits=limits, purpose=purpose)
-        out = res.to_dict()
-        out["files"] = _collect_outputs(work, seeded)
+        out = _public_result(res)
+        listing = _collect_outputs(work, seeded)
+        out["files"] = list(listing)
+        out["files_truncated"] = listing.truncated
         return out
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -366,10 +464,12 @@ class _GateJob:
         self.agent = agent
         self.started = time.time()
         self.done = threading.Event()
+        self.cancel = threading.Event()  # set at server shutdown: the gate stops and records it
         self.error: str | None = None
 
 
 _jobs: dict[str, _GateJob] = {}
+SHUTDOWN_WAIT_S = 30.0
 
 
 def _gate_running() -> _GateJob | None:
@@ -410,24 +510,34 @@ def changeset_score(changeset_id: str, session: str | None = None) -> dict:
     One gate run at a time per server."""
     with _lock:
         s = _session(session)
-        rt().changesets.get(changeset_id)  # exists and its overlay is intact
+        gate = rt().gate
+        gate.check_scorable(changeset_id)  # exists, intact, and never promoted or rolled back
         busy = _gate_running()
         if busy:
-            raise ValueError(f"the gate is already scoring {busy.cs_id} (started by {busy.agent}); "
-                             "one run at a time")
-        job = _jobs[changeset_id] = _GateJob(changeset_id, s.agent)
-        gate = rt().gate
+            raise Refused(f"the gate is already scoring {busy.cs_id} (started by {busy.agent}); "
+                          "one run at a time")
+        job = _GateJob(changeset_id, s.agent)
 
-    def run():
+        def run():
+            try:
+                gate.score(s, changeset_id, cancel=job.cancel)
+            except BaseException as exc:  # noqa: BLE001 - reported by changeset_status
+                job.error = f"{type(exc).__name__}: {exc}"
+            finally:
+                job.done.set()
+                _maybe_anchor()
+
+        previous = _jobs.get(changeset_id)
+        _jobs[changeset_id] = job
         try:
-            gate.score(s, changeset_id)
-        except BaseException as exc:  # noqa: BLE001 - reported by changeset_status
-            job.error = f"{type(exc).__name__}: {exc}"
-        finally:
-            job.done.set()
-            _maybe_anchor()
-
-    threading.Thread(target=run, daemon=True, name=f"oasis-gate-{changeset_id}").start()
+            threading.Thread(target=run, daemon=True, name=f"oasis-gate-{changeset_id}").start()
+        except BaseException:
+            job.done.set()  # never leave a job that blocks every later score and promote
+            if previous is None:
+                _jobs.pop(changeset_id, None)
+            else:
+                _jobs[changeset_id] = previous
+            raise
     return {"changeset_id": changeset_id, "state": "scoring", "started_by": s.agent,
             "next": f"changeset_status(changeset_id={changeset_id!r}, wait_s=300)"}
 
@@ -493,21 +603,33 @@ def changeset_promote(changeset_id: str, session: str | None = None) -> dict:
     def go():
         busy = _gate_running()
         if busy:
-            raise ValueError(f"the gate is scoring {busy.cs_id}; promoting now would invalidate that run")
+            raise Refused(f"the gate is scoring {busy.cs_id}; promoting now would invalidate that run")
         return rt().promoter.promote(_session(session), changeset_id)
     return _call(go)
+
+
+def _shutdown(wait_s: float = SHUTDOWN_WAIT_S) -> None:
+    """Stop running gate jobs (each records its gate.score as interrupted and removes its workdir),
+    wait for them up to wait_s, then exit the sessions they were signing with."""
+    jobs = [j for j in _jobs.values() if not j.done.is_set()]
+    for j in jobs:
+        j.cancel.set()
+    deadline = time.monotonic() + wait_s
+    for j in jobs:
+        j.done.wait(max(0.0, deadline - time.monotonic()))
+    with _lock:
+        for s in list(_sessions.values()):
+            try:
+                rt().identity.exit(s, {"reason": "mcp server shutdown"})
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def main() -> None:
     try:
         mcp.run("stdio")
     finally:
-        with _lock:
-            for s in list(_sessions.values()):
-                try:
-                    rt().identity.exit(s, {"reason": "mcp server shutdown"})
-                except Exception:  # noqa: BLE001
-                    pass
+        _shutdown()
 
 
 if __name__ == "__main__":

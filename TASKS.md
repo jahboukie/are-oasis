@@ -7,7 +7,7 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
 **Current phase: 2 — L2 Execution Engine (sandbox, changeset, gate, promotion and dogfood switch-over and MCP tools done; next: replay of exec/gate/promote events).**
-Last updated: 2026-12-24 by Wayfinder (on top of commit `449ac3d` on `main`, https://github.com/jahboukie/are-oasis).
+Last updated: 2026-12-24 by Wayfinder (on top of commit `8e87519` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -179,6 +179,11 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       tool. OASIS refusals now reach MCP clients as ToolError messages (also the memory tools). Built through
       the gate: changeset `c_a571d48bb86e492e` accepted 172/172 (5m26s), promoted at seq 492 (op
       `p_fc16199a3b37`) [tests/test_mcp_l2.py; real server lists all 5 tools; design m_fa5059b9665249d3]
+- [x] Review fixes for commit `8e87519`: bounded sandbox read-back, seed file/folder clash, fuel=0, refusal
+      classes, host error detail hidden, no re-scoring promoted/rolled-back changesets (`Gate.check_scorable`),
+      gate cancel at server shutdown (recorded as `interrupted`), failed thread start, linked folders listed.
+      Changeset `c_662f283f94f144c1` (high-risk: gate.py) accepted 188/188 (gate.score seq 561), approved by
+      the user, promoted at seq 572 (op `p_190078c1ae6d`) [tests/test_mcp_hardening.py; design m_bbb25ae7cbf74b27]
 - [x] CLI: `oasis exec run`, `oasis change submit|status|promote|rollback` — done: `oasis exec run`,
       `oasis runtime fetch|install|list|verify`, `oasis change submit|show|list|materialize|score|status|
       promote|approve|rollback|recover` — all done
