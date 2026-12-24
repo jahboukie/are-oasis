@@ -6,8 +6,8 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 — L2 Execution Engine (sandbox, changeset, gate, promotion and dogfood switch-over done; next: MCP tools, replay of exec/gate/promote events).**
-Last updated: 2026-12-24 by Wayfinder (on top of commit `1e0d439` on `main`, https://github.com/jahboukie/are-oasis).
+**Current phase: 2 — L2 Execution Engine (sandbox, changeset, gate, promotion and dogfood switch-over and MCP tools done; next: replay of exec/gate/promote events).**
+Last updated: 2026-12-24 by Wayfinder (on top of commit `449ac3d` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -174,8 +174,12 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
 - [x] `oasis change rollback <id>` restores the backup, audited — refuses if files changed since promotion
 
 ### Interfaces
-- [ ] MCP tools: `sandbox_run`, `changeset_submit`, `changeset_status`, `changeset_promote`
-- [~] CLI: `oasis exec run`, `oasis change submit|status|promote|rollback` — done: `oasis exec run`,
+- [x] MCP tools: `sandbox_run`, `changeset_submit`, `changeset_status`, `changeset_promote` — plus
+      `changeset_score` (gate in a background thread; `changeset_status(wait_s=...)` waits for it). No approve
+      tool. OASIS refusals now reach MCP clients as ToolError messages (also the memory tools). Built through
+      the gate: changeset `c_a571d48bb86e492e` accepted 172/172 (5m26s), promoted at seq 492 (op
+      `p_fc16199a3b37`) [tests/test_mcp_l2.py; real server lists all 5 tools; design m_fa5059b9665249d3]
+- [x] CLI: `oasis exec run`, `oasis change submit|status|promote|rollback` — done: `oasis exec run`,
       `oasis runtime fetch|install|list|verify`, `oasis change submit|show|list|materialize|score|status|
       promote|approve|rollback|recover` — all done
 - [ ] Replay covers exec/gate/promote events (state digest includes changeset projection)
@@ -198,7 +202,7 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
 - [x] CLAUDE.md updated: changes to OASIS code go through `changeset_submit` → gate → promote — itself shipped
   as changeset `c_443172e780bd4ed3` (high-risk): accepted 169/169 (gate.score seq 429), approved by human
   operator `Jeremy` at seq 437, promoted at seq 442 (op `p_c0625b18602b`); `oasis audit verify` clean.
-  Until the MCP tools land, the workflow uses the `oasis change` CLI.
+  The MCP tools exist since `c_a571d48bb86e492e`; the CLI workflow still works.
 
 ---
 
