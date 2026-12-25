@@ -6,8 +6,8 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 — L2 Execution Engine (sandbox, changeset, gate, promotion and dogfood switch-over and MCP tools done; next: replay of exec/gate/promote events).**
-Last updated: 2026-12-24 by Wayfinder (on top of commit `8e87519` on `main`, https://github.com/jahboukie/are-oasis).
+**Current phase: 2 — L2 Execution Engine (sandbox, changeset, gate, promotion, dogfood switch-over, MCP tools and exec replay done; next: container fallback, then the Phase 2 follow-ups).**
+Last updated: 2026-12-25 by Wayfinder (on top of commit `cd07ff2` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -187,7 +187,16 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
 - [x] CLI: `oasis exec run`, `oasis change submit|status|promote|rollback` — done: `oasis exec run`,
       `oasis runtime fetch|install|list|verify`, `oasis change submit|show|list|materialize|score|status|
       promote|approve|rollback|recover` — all done
-- [ ] Replay covers exec/gate/promote events (state digest includes changeset projection)
+- [x] Replay covers exec/gate/promote events (state digest includes changeset projection) — new
+      `exec/projection.py` rebuilds every changeset, gate run, sandbox run and promote/rollback from ledger
+      attrs alone (erasure-stable digest); `next_state` is the one lifecycle definition, shared with
+      `Promoter.status`. Replay reports lifecycle violations (no accepted gate, self-approval, unapproved
+      high-risk, scoring after promotion, unmatched/foreign closes, unknown changesets), lists open operations,
+      and at the head compares live `Promoter.status` per changeset and checks overlay + backup manifests
+      against the ledger. Changeset `c_160b2e160a564a63` (high-risk) accepted 198/198 (gate.score seq 633),
+      approved by the user, promoted at seq 641 (op `p_bcc0c8490887`). Live `oasis audit replay`: ok, 7
+      changesets, 0 violations, nothing open, live matches, 5 backups intact; full suite 198 passed
+      [tests/test_replay_exec.py; design m_e84ac175c38743e5]
 
 ### Tests (exit criteria)
 - [x] Escape attempts blocked: read outside preopen, path traversal, symlink escape, network, fuel bomb, memory bomb, infinite loop

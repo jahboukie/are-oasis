@@ -103,7 +103,8 @@ def cmd_audit(args):
                 for line in narrate(rt.ledger, args.start, args.upto, args.agent):
                     print(line)
                 return
-            out = replay(rt.ledger, args.upto, live=rt.memory, check_tsa=not args.no_tsa)
+            out = replay(rt.ledger, args.upto, live=rt.memory, check_tsa=not args.no_tsa,
+                         exec_live=rt.promoter)
             _print(out)
             sys.exit(0 if out["ok"] else 1)
         elif c == "anchor":

@@ -40,6 +40,7 @@ from . import overlay
 from .changeset import Changesets
 from .gate import Gate, repo_digest
 from .paths import check_no_links, safe_relpath
+from .projection import LIFECYCLE_ACTIONS, lifecycle
 
 _replace = os.replace  # indirection so tests can simulate a crash mid-commit
 _unlink = os.unlink
@@ -83,21 +84,11 @@ class Promoter:
         """Lifecycle derived from the ledger: submitted -> scored -> pending_approval/approved ->
         promoted -> rolled_back (or promote_failed)."""
         self.changesets.get(cs_id)  # existence + integrity
-        state, last = "submitted", None
         events = []
-        for action in ("gate.score", "change.pending_approval", "change.approve", "change.promote",
-                       "change.promote.failed", "change.rollback"):
+        for action in LIFECYCLE_ACTIONS:
             events += self.ledger.find(action, changeset_id=cs_id)
-        for e in sorted(events, key=lambda e: e.seq):
-            last = e
-            state = {
-                "gate.score": f"scored_{e.attrs.get('verdict')}",
-                "change.pending_approval": "pending_approval",
-                "change.approve": "approved",
-                "change.promote": "promoted",
-                "change.promote.failed": "promote_failed",
-                "change.rollback": "rolled_back",
-            }[e.action]
+        # the same transition function replay uses (exec/projection.py)
+        state, last = lifecycle(sorted(events, key=lambda e: e.seq))
         return {"changeset_id": cs_id, "state": state, "last_seq": last.seq if last else None,
                 "gate": self.gate.latest(cs_id)}
 
