@@ -8,11 +8,15 @@ memory's `projector.apply` is shared by the live engine and replay.
   * every changeset: author, risk, lifecycle state, latest gate run and verdict, approvals and
     promote/rollback operations;
   * operations that started but were never closed (sandbox runs, gate runs, promotions and
-    rollbacks). At the head of a live ledger these may simply still be running;
+    rollbacks). At the head of a live ledger these may simply still be running. A promotion or
+    rollback whose process died before writing its journal can only be cleared by a stale-lock
+    `change.recover` (which names no operation); such operations are listed as abandoned;
   * violations: sequences the live code refuses to produce, so their presence means the ledger
     was written by something that bypassed or broke the rules. Examples are a promotion without
     an accepted gate run, a high-risk promotion without an approval by someone other than the
-    author, a gate run after promotion, or a close that does not match its start.
+    author, a gate run after promotion, or a close that does not match its start. A close that
+    does not match leaves the real start open. Malformed entries (a missing or non-text id) are
+    violations too, never crashes: replay must always produce a report.
 
 Only `attrs` are used, never payloads, so the projection is identical after a GDPR erasure.
 `digest()` is the SHA-256 of the canonical state, so auditors can compare replays of the same
@@ -56,12 +60,17 @@ def lifecycle(events: Iterable[Entry]) -> tuple[str, Entry | None]:
     return state, last
 
 
+class _Malformed(Exception):
+    pass
+
+
 class ExecProjection:
     def __init__(self) -> None:
         self.changesets: dict[str, dict] = {}
         self.open_runs: dict[str, dict] = {}    # exec.start run_id -> who/when
         self.open_gates: dict[int, dict] = {}   # gate.start seq -> changeset
         self.open_ops: dict[str, dict] = {}     # promote/rollback op_id -> changeset
+        self.abandoned_ops: dict[str, dict] = {}  # cleared by a stale-lock change.recover
         self.violations: list[dict] = []
         self.events: Counter = Counter()
 
@@ -70,12 +79,19 @@ class ExecProjection:
         self.violations.append({"seq": e.seq, "action": e.action, "agent": e.agent, "rule": rule,
                                 "detail": detail})
 
-    def _cs(self, e: Entry) -> dict | None:
-        cid = e.attrs.get("changeset_id")
+    @staticmethod
+    def _id(e: Entry, name: str) -> str:
+        v = e.attrs.get(name)
+        if not isinstance(v, str) or not v:
+            raise _Malformed(f"attr {name!r} is missing or not text: {v!r}"[:200])
+        return v
+
+    def _cs(self, e: Entry) -> tuple[str, dict | None]:
+        cid = self._id(e, "changeset_id")
         cs = self.changesets.get(cid)
         if cs is None:
             self._violation(e, "unknown_changeset", f"{cid!r} was never submitted")
-        return cs
+        return cid, cs
 
     def _latest_accepted(self, e: Entry, cs: dict, gate_seq) -> bool:
         if gate_seq != cs["gate_seq"]:
@@ -88,28 +104,40 @@ class ExecProjection:
 
     # ------------------------------------------------------------------ apply
     def apply(self, e: Entry) -> None:
-        a, act = e.attrs, e.action
-        if not (act.startswith(("change.", "gate.", "exec."))):
+        if not e.action.startswith(("change.", "gate.", "exec.")):
             return
-        self.events[act] += 1
+        self.events[e.action] += 1
+        try:
+            self._apply(e)
+        except _Malformed as exc:
+            self._violation(e, "malformed_entry", str(exc))
+        except Exception as exc:  # noqa: BLE001 - replay must always produce a report
+            self._violation(e, "malformed_entry", f"{type(exc).__name__}: {exc}"[:200])
+
+    def _apply(self, e: Entry) -> None:
+        a, act = e.attrs, e.action
 
         if act == "exec.start":
-            if a.get("run_id") in self.open_runs:
-                self._violation(e, "duplicate_start", f"run {a.get('run_id')} is already open")
-            self.open_runs[a.get("run_id")] = {"start_seq": e.seq, "agent": e.agent}
+            rid = self._id(e, "run_id")
+            if rid in self.open_runs:
+                self._violation(e, "duplicate_start", f"run {rid} is already open")
+            self.open_runs[rid] = {"start_seq": e.seq, "agent": e.agent}
             return
         if act == "exec.run":
-            run = self.open_runs.pop(a.get("run_id"), None)
+            rid = self._id(e, "run_id")
+            run = self.open_runs.get(rid)
             if run is None or run["start_seq"] != a.get("start_seq"):
-                self._violation(e, "unmatched_close", f"no open exec.start for run {a.get('run_id')}")
-            elif run["agent"] != e.agent:
+                self._violation(e, "unmatched_close", f"no open exec.start for run {rid} at seq {a.get('start_seq')}")
+                return
+            del self.open_runs[rid]
+            if run["agent"] != e.agent:
                 self._violation(e, "close_by_other_agent", f"started by {run['agent']}")
             return
         if act == "gate.baseline":
             return
 
         if act == "change.submit":
-            cid = a.get("changeset_id")
+            cid = self._id(e, "changeset_id")
             if cid in self.changesets:
                 self._violation(e, "duplicate_changeset", f"{cid} was already submitted")
                 return
@@ -121,30 +149,37 @@ class ExecProjection:
             return
 
         if act == "change.recover":
-            op_id = a.get("op_id")
-            if op_id is not None:
-                op = self.open_ops.pop(op_id, None)
-                if op is None:
-                    self._violation(e, "unmatched_close", f"no open operation {op_id}")
-                elif op["kind"] != a.get("kind"):
-                    self._violation(e, "unmatched_close", f"{op_id} is a {op['kind']}, not {a.get('kind')}")
+            if a.get("op_id") is not None:
+                op_id = self._id(e, "op_id")
+                op = self.open_ops.get(op_id)
+                if op is None or op["kind"] != a.get("kind"):
+                    self._violation(e, "unmatched_close", f"no open {a.get('kind')} operation {op_id}")
+                    return
+                del self.open_ops[op_id]
+            elif a.get("stale_lock"):
+                # The process died before journaling, so the recover cannot name the operation. The
+                # promote lock allows one operation at a time: whatever is still open was abandoned.
+                for op_id, op in list(self.open_ops.items()):
+                    self.abandoned_ops[op_id] = {**op, "recover_seq": e.seq}
+                    del self.open_ops[op_id]
             return
 
-        cs = self._cs(e)
+        cid, cs = self._cs(e)
         if cs is None:
             return
-        cid = a["changeset_id"]
 
         if act == "gate.start":
             if cs["closed"]:
                 self._violation(e, "scored_after_promotion", f"{cid} is {cs['state']}")
             self.open_gates[e.seq] = {"changeset_id": cid, "agent": e.agent}
         elif act == "gate.score":
-            g = self.open_gates.pop(a.get("start_seq"), None)
+            g = self.open_gates.get(a.get("start_seq"))
             if g is None or g["changeset_id"] != cid:
                 self._violation(e, "unmatched_close", f"no open gate.start at seq {a.get('start_seq')}")
-            elif g["agent"] != e.agent:
-                self._violation(e, "close_by_other_agent", f"started by {g['agent']}")
+            else:
+                del self.open_gates[a.get("start_seq")]
+                if g["agent"] != e.agent:
+                    self._violation(e, "close_by_other_agent", f"started by {g['agent']}")
             cs["gate_seq"], cs["verdict"] = e.seq, a.get("verdict")
             cs["gate_runs"] += 1
         elif act == "change.pending_approval":
@@ -152,15 +187,16 @@ class ExecProjection:
                 self._violation(e, "approval_not_needed", f"{cid} is {cs['risk']}-risk")
             self._latest_accepted(e, cs, a.get("gate_seq"))
         elif act == "change.approve":
-            if e.agent.lower() == cs["author"].lower():
+            self_approval = e.agent.lower() == cs["author"].lower()
+            if self_approval:
                 self._violation(e, "self_approval", f"{e.agent} is the author of {cid}")
-            ok = self._latest_accepted(e, cs, a.get("gate_seq"))
-            if ok and e.agent.lower() != cs["author"].lower():
+            if self._latest_accepted(e, cs, a.get("gate_seq")) and not self_approval:
                 cs["approvals"].append({"seq": e.seq, "agent": e.agent, "gate_seq": a.get("gate_seq")})
         elif act in ("change.promote.start", "change.rollback.start"):
             kind = act.split(".")[1]
-            if a.get("op_id") in self.open_ops:
-                self._violation(e, "duplicate_start", f"operation {a.get('op_id')} is already open")
+            op_id = self._id(e, "op_id")
+            if op_id in self.open_ops:
+                self._violation(e, "duplicate_start", f"operation {op_id} is already open")
             if kind == "promote":
                 if cs["closed"]:
                     self._violation(e, "promote_after_close", f"{cid} is {cs['state']}")
@@ -172,17 +208,20 @@ class ExecProjection:
                     self._violation(e, "rollback_not_promoted", f"{cid} is {cs['state']}")
                 elif a.get("of_op") != cs["promote_op"]:
                     self._violation(e, "rollback_wrong_op", f"{a.get('of_op')} is not {cs['promote_op']}")
-            self.open_ops[a.get("op_id")] = {"kind": kind, "changeset_id": cid, "start_seq": e.seq}
+            self.open_ops[op_id] = {"kind": kind, "changeset_id": cid, "start_seq": e.seq}
         elif act in ("change.promote", "change.rollback", "change.promote.failed", "change.rollback.failed"):
             kind = act.split(".")[1]
-            op = self.open_ops.pop(a.get("op_id"), None)
+            op_id = self._id(e, "op_id")
+            op = self.open_ops.get(op_id)
             if op is None or op["start_seq"] != a.get("start_seq") or op["changeset_id"] != cid \
                     or op["kind"] != kind:
-                self._violation(e, "unmatched_close", f"no open {kind} {a.get('op_id')} at seq {a.get('start_seq')}")
+                self._violation(e, "unmatched_close", f"no open {kind} {op_id} at seq {a.get('start_seq')}")
+            else:
+                del self.open_ops[op_id]
             if act == "change.promote":
-                cs["promote_op"], cs["closed"] = a.get("op_id"), True
+                cs["promote_op"], cs["closed"] = op_id, True
             if not act.endswith(".failed"):
-                cs["ops"].append({"seq": e.seq, "kind": kind, "op_id": a.get("op_id")})
+                cs["ops"].append({"seq": e.seq, "kind": kind, "op_id": op_id})
         # change.materialize and anything else: changeset must exist (checked above), no state change
 
         if act in LIFECYCLE_ACTIONS:
@@ -195,14 +234,18 @@ class ExecProjection:
 
     # ------------------------------------------------------------------ results
     def state(self) -> dict:
+        def by_start(d: dict) -> dict:
+            return {k: v for k, v in sorted(d.items(), key=lambda kv: kv[1]["start_seq"])}
+
         return {
             "changesets": {cid: {k: v for k, v in cs.items() if k != "closed"}
                            for cid, cs in sorted(self.changesets.items())},
             "open": {
-                "exec_runs": {k: v for k, v in sorted(self.open_runs.items(), key=lambda kv: kv[1]["start_seq"])},
+                "exec_runs": by_start(self.open_runs),
                 "gate_runs": {str(k): v for k, v in sorted(self.open_gates.items())},
-                "operations": {k: v for k, v in sorted(self.open_ops.items(), key=lambda kv: kv[1]["start_seq"])},
+                "operations": by_start(self.open_ops),
             },
+            "abandoned_operations": by_start(self.abandoned_ops),
             "violations": self.violations,
         }
 
@@ -217,5 +260,6 @@ class ExecProjection:
             "by_state": dict(sorted(Counter(cs["state"] for cs in self.changesets.values()).items())),
             "events": dict(sorted(self.events.items())),
             "open": {k: list(v.keys()) for k, v in st["open"].items()},
+            "abandoned_operations": list(st["abandoned_operations"].keys()),
             "violations": self.violations,
         }

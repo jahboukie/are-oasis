@@ -7,7 +7,7 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
 **Current phase: 2 — L2 Execution Engine (sandbox, changeset, gate, promotion, dogfood switch-over, MCP tools and exec replay done; next: container fallback, then the Phase 2 follow-ups).**
-Last updated: 2026-12-25 by Wayfinder (on top of commit `cd07ff2` on `main`, https://github.com/jahboukie/are-oasis).
+Last updated: 2026-12-25 by Wayfinder (on top of commit `ec999f6` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -196,7 +196,15 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       against the ledger. Changeset `c_160b2e160a564a63` (high-risk) accepted 198/198 (gate.score seq 633),
       approved by the user, promoted at seq 641 (op `p_bcc0c8490887`). Live `oasis audit replay`: ok, 7
       changesets, 0 violations, nothing open, live matches, 5 backups intact; full suite 198 passed
-      [tests/test_replay_exec.py; design m_e84ac175c38743e5]
+      [tests/test_replay_exec.py; design m_e84ac175c38743e5, superseded by m_f08f3161217a43a5]
+- [x] Review fixes for commit `ec999f6`: erased submit payload skipped (not an overlay problem), live states
+      read up to replay's head (no false mismatch while a gate finishes), malformed ids → `malformed_entry`
+      violations instead of crashes, `op_id` validated before use as a folder name, only real erasures count as
+      skipped, stale-lock `change.recover` → `abandoned_operations`, unmatched closes leave the real start open.
+      Changeset `c_5c2b2a3439324137` (high-risk) accepted 204/204 (gate.score seq 691), approved by the user,
+      promoted at seq 698 (op `p_5a96e3ffed32`). Live replay: ok, 8 changesets, 0 violations, 8 overlays and
+      6 backups intact; full suite 204 passed [tests/test_replay_exec_hardening.py; m_f08f3161217a43a5].
+      Known gap (pre-existing): memory replay's `live.sync()` syncs to the current head, not replay's
 
 ### Tests (exit criteria)
 - [x] Escape attempts blocked: read outside preopen, path traversal, symlink escape, network, fuel bomb, memory bomb, infinite loop

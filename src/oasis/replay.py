@@ -6,18 +6,21 @@
 3. Re-project the execution engine (L2: changesets, gate runs, sandbox runs, promotions) from
    the ledger alone (exec/projection.py). Report violations of the lifecycle rules and
    operations that were never closed. With the live promoter at the head, also check that every
-   changeset's live state equals the replayed one, and that the overlay and backup manifests on
-   disk still match the hashes the ledger recorded.
+   changeset's live state (read up to the same head) equals the replayed one, and that the overlay
+   and backup manifests on disk still match the hashes the ledger recorded. Manifests whose
+   recorded hash was erased (GDPR) are counted as skipped, not as problems.
 
 `ok` needs all of these: a verified ledger, matching memory state, no lifecycle violations, and
 (when checked) matching changeset states and intact manifests. Operations still open at the head
-are listed but do not fail replay, because a gate run may simply be in progress.
+are listed but do not fail replay, because a gate run may simply be in progress. Malformed
+entries are reported as violations or problems; replay never stops without a report.
 
 `narrate` renders the ledger as a human-readable timeline for auditors.
 """
 
 from __future__ import annotations
 
+import re
 import tempfile
 from collections import Counter
 from pathlib import Path
@@ -27,34 +30,62 @@ from .ledger import Entry, Ledger
 from .memory import projector, store
 
 
-def _check_exec_live(ledger: Ledger, proj: ExecProjection, op_entries: list[Entry], promoter) -> dict:
-    """Compare the replayed L2 state with the live promoter and the manifests on disk."""
-    from .exec.promote import PromotionError
+_OP_ID = re.compile(r"^[pr]_[0-9a-f]{12}$")  # Promoter op ids: p_/r_ + 12 hex (also a safe folder name)
 
+
+def _problem(cid, artefact: str, problem: str, **extra) -> dict:
+    return {"changeset_id": cid, "artefact": artefact, "problem": problem[:300], **extra}
+
+
+def _check_exec_live(ledger: Ledger, proj: ExecProjection, op_entries: list[Entry], promoter,
+                     upto: int) -> dict:
+    """Compare the replayed L2 state with the live promoter and the manifests on disk.
+
+    Live lifecycle states are read up to `upto` (replay's head), so entries appended while replay
+    runs, e.g. by a gate run in progress, are not mistaken for a mismatch. Erased payloads are
+    counted as skipped, never as problems; a missing payload that was NOT erased is a problem."""
     mismatches, problems = [], []
+    overlays_checked = overlays_skipped = 0
     for cid, cs in proj.state()["changesets"].items():
         try:
-            live_state = promoter.status(cid)["state"]
-        except Exception as exc:  # noqa: BLE001 - an unreadable changeset is a finding, not a crash
-            problems.append({"changeset_id": cid, "artefact": "overlay", "problem": f"{type(exc).__name__}: {exc}"})
+            live_state, _ = promoter.lifecycle_state(cid, upto=upto)
+        except Exception as exc:  # noqa: BLE001 - a finding, never a crash
+            problems.append(_problem(cid, "ledger", f"{type(exc).__name__}: {exc}"))
             continue
         if live_state != cs["state"]:
             mismatches.append({"changeset_id": cid, "replayed": cs["state"], "live": live_state})
-    skipped = 0
-    for e in op_entries:
-        p = ledger.payload(e)
-        if p is None or not p.get("backup_manifest_sha256"):
-            skipped += 1  # erased payload: the expected hash is gone
-            continue
         try:
-            promoter._load_backup(promoter.backups_root / e.attrs["op_id"], p["backup_manifest_sha256"])
-        except (OSError, ValueError, PromotionError) as exc:
-            problems.append({"changeset_id": e.attrs.get("changeset_id"), "artefact": "backup",
-                             "op_id": e.attrs.get("op_id"), "seq": e.seq,
-                             "problem": f"{type(exc).__name__}: {exc}"})
-    return {"live_matches_ledger": not mismatches, "mismatches": mismatches,
-            "artefact_problems": problems, "backups_checked": len(op_entries) - skipped,
-            "backups_skipped_erased": skipped}
+            if ledger.is_redacted(ledger.entry(cs["submit_seq"])):
+                overlays_skipped += 1  # GDPR erasure: the manifest hash it was checked against is gone
+                continue
+            promoter.changesets.get(cid)
+            overlays_checked += 1
+        except Exception as exc:  # noqa: BLE001
+            problems.append(_problem(cid, "overlay", f"{type(exc).__name__}: {exc}"))
+
+    backups_checked = backups_skipped = 0
+    for e in op_entries:
+        cid, op_id = e.attrs.get("changeset_id"), e.attrs.get("op_id")
+        try:
+            if ledger.is_redacted(e):
+                backups_skipped += 1
+                continue
+            p = ledger.payload(e)
+            sha = p.get("backup_manifest_sha256") if isinstance(p, dict) else None
+            if not sha:
+                problems.append(_problem(cid, "backup", "the entry records no backup manifest hash",
+                                         seq=e.seq, op_id=op_id))
+                continue
+            if not isinstance(op_id, str) or not _OP_ID.match(op_id):
+                problems.append(_problem(cid, "backup", f"invalid op_id {op_id!r}", seq=e.seq))
+                continue
+            promoter._load_backup(promoter.backups_root / op_id, sha)
+            backups_checked += 1
+        except Exception as exc:  # noqa: BLE001
+            problems.append(_problem(cid, "backup", f"{type(exc).__name__}: {exc}", seq=e.seq, op_id=op_id))
+    return {"live_matches_ledger": not mismatches, "mismatches": mismatches, "artefact_problems": problems,
+            "overlays_checked": overlays_checked, "overlays_skipped_erased": overlays_skipped,
+            "backups_checked": backups_checked, "backups_skipped_erased": backups_skipped}
 
 
 def replay(ledger: Ledger, upto: int | None = None, live=None, check_tsa: bool = True,
@@ -102,7 +133,7 @@ def replay(ledger: Ledger, upto: int | None = None, live=None, check_tsa: bool =
         out["live_state_digest"] = live.digest()
         out["state_matches_ledger"] = out["live_state_digest"] == digest
     if exec_live is not None and upto == head:
-        out["exec"].update(_check_exec_live(ledger, proj, op_entries, exec_live))
+        out["exec"].update(_check_exec_live(ledger, proj, op_entries, exec_live, upto))
     ex = out["exec"]
     out["ok"] = (report.ok and out.get("state_matches_ledger", True) and not ex["violations"]
                  and ex.get("live_matches_ledger", True) and not ex.get("artefact_problems"))

@@ -84,13 +84,20 @@ class Promoter:
         """Lifecycle derived from the ledger: submitted -> scored -> pending_approval/approved ->
         promoted -> rolled_back (or promote_failed)."""
         self.changesets.get(cs_id)  # existence + integrity
+        state, last = self.lifecycle_state(cs_id)
+        return {"changeset_id": cs_id, "state": state, "last_seq": last.seq if last else None,
+                "gate": self.gate.latest(cs_id)}
+
+    def lifecycle_state(self, cs_id: str, upto: int | None = None):
+        """(state, last lifecycle entry) from the ledger alone, using the same transition function as
+        replay (exec/projection.py). Needs no overlay or payload, so it also works after an erasure;
+        `upto` ignores entries appended after that seq (replay compares at its own head)."""
         events = []
         for action in LIFECYCLE_ACTIONS:
             events += self.ledger.find(action, changeset_id=cs_id)
-        # the same transition function replay uses (exec/projection.py)
-        state, last = lifecycle(sorted(events, key=lambda e: e.seq))
-        return {"changeset_id": cs_id, "state": state, "last_seq": last.seq if last else None,
-                "gate": self.gate.latest(cs_id)}
+        if upto is not None:
+            events = [e for e in events if e.seq <= upto]
+        return lifecycle(sorted(events, key=lambda e: e.seq))
 
     def _latest_gate(self, cs_id: str):
         found = self.ledger.find("gate.score", changeset_id=cs_id)
