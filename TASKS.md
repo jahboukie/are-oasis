@@ -6,8 +6,8 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 — L2 Execution Engine (sandbox, changeset, gate, promotion, dogfood switch-over, MCP tools and exec replay done; next: container fallback, then the Phase 2 follow-ups).**
-Last updated: 2026-12-25 by Wayfinder (on top of commit `ec999f6` on `main`, https://github.com/jahboukie/are-oasis).
+**Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the Phase 2 follow-ups, starting with Ctrl-C during a sandbox run, then Phase 3.**
+Last updated: 2026-12-25 by Wayfinder (on top of commit `5ad28cf` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -80,7 +80,7 @@ Last updated: 2026-12-25 by Wayfinder (on top of commit `ec999f6` on `main`, htt
 
 ---
 
-## Phase 2 — L2 Execution Engine ⏳ (current)
+## Phase 2 — L2 Execution Engine ✅ (exit criteria met; follow-ups open)
 
 Exit criteria (PLAN.md §4): sandbox escapes blocked in tests · gate rejects < 90 % · promotion is atomic and audited.
 Dogfood: from the end of this phase, all further changes to OASIS's own code pass through the gate.
@@ -215,7 +215,11 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
 - [x] Promotion atomic under simulated crash; every step in the ledger; replay still equals live
       [tests/test_promote.py: injected failure + subprocess os._exit(9) mid-commit → recovered byte-for-byte;
       submit→gate.start→gate.score→change.promote.start→change.promote; replay ok; full suite 168 passed]
-- [ ] Container fallback for native PowerShell/bash scripts — design recorded; implementation may slip to a later phase
+- [~] Container fallback for native PowerShell/bash scripts — **deferred** by the user (2026-12-25) to the first
+      phase that needs native scripts (Phase 3 parsers at the earliest; tracked there). Not an exit criterion; nothing
+      in Phase 2 runs native scripts. Machine state: no Docker; WSL2 Ubuntu present but not isolated by default
+      (/mnt/c automount, Windows interop, shared network) → a WSL runner would be partial isolation, Docker real
+      isolation. Ask the user before creating a distro or requiring Docker [m_f89be96b915440bb]
 
 ### Dogfood switch-over
 - [x] First OASIS change promoted through its own gate (record the changeset id here) — `c_7c6f22a64a5c4715`
@@ -234,6 +238,8 @@ Exit: library + parsers for PDF, DOCX, XLSX, CSV, EML; exercises graded. Dogfood
 - [ ] Content-addressed, read-only ingest (`ingest.file` ledger event, sha256 identity, dedup)
 - [ ] Library hierarchy `library/<family>/<ext>/` incl. `unknown/<ext>/`; archives unpacked into own entries
 - [ ] Parsers run inside the L2 sandbox; emit text, structure, locators (page / cell / line)
+- [ ] Container runner for native PowerShell/bash scripts, if any parser or exercise needs one (deferred from
+      Phase 2; decide WSL vs Docker with the user first) [m_f89be96b915440bb]
 - [ ] Parsers: PDF, DOCX, XLSX, CSV, EML (then ODT, XLS, MSG, images/OCR)
 - [ ] Training ground: graded exercises per file type with ground truth; scores ledgered; winning approaches stored as `procedure` memories
 - [ ] Ingest PLAN.md, CLAUDE.md, TASKS.md and a sample SME corpus
