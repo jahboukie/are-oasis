@@ -6,8 +6,8 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the Phase 2 follow-ups, starting with Ctrl-C during a sandbox run, then Phase 3.**
-Last updated: 2026-12-25 by Wayfinder (on top of commit `5ad28cf` on `main`, https://github.com/jahboukie/are-oasis).
+**Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the Phase 2 follow-ups (Ctrl-C done; next: concurrent creation of a new home), then Phase 3.**
+Last updated: 2026-12-26 by Wayfinder (on top of commit `571ae00` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -123,9 +123,16 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       tests/test_sandbox.py; m_9dcf4876f55a41c1]
 
 ### Phase 2 follow-ups (non-blocking, found while verifying the sandbox — m_1a2d48f1ef1b45d6)
-- [ ] Ctrl-C during a run only takes effect at the run's timeout/fuel limit (the wasm call doesn't check
+- [x] Ctrl-C during a run only takes effect at the run's timeout/fuel limit (the wasm call doesn't check
       Python signals; Ctrl-C at 0.5 s surfaced at 3.2 s with `timeout_s=3`) → SIGINT handler that ends the
-      store's epoch deadline
+      store's epoch deadline — done: per-run `_Watchdog` on wasmtime's epoch-deadline callback (~50 ms) stops
+      the guest on Ctrl-C (main-thread runs only; handler restored) and enforces the timeout; `exec.run`
+      records `interrupted` with the output so far, then KeyboardInterrupt is re-raised; falls back to the old
+      single deadline if wasmtime-py's private bindings are missing. Changeset `c_302eaa8047234131`
+      (high-risk) accepted 210/210 (gate.score seq 759), approved by the user, promoted at seq 766 (op
+      `p_f5297d314baf`); a 60 s loop now stops in < 1 s; full suite 210 passed; live replay ok
+      [tests/test_sandbox_interrupt.py; m_b82eaa0e0a794d91, gotchas m_3ef26a17b01841b0]. Not covered:
+      Ctrl-Break, blocking host calls, MCP shutdown stopping a running guest
 - [ ] Two processes opening a brand-new OASIS home at once can fail with `database is locked`
       (ledger `connect()` / genesis, Phase 1 code); an existing home is fine
 - [ ] Quarantined runtime installs (`.q-*`, ~76 MB each) are kept forever → audited `oasis runtime prune`

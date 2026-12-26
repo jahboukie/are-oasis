@@ -16,14 +16,26 @@ start a run. Content (argv, outputs, output hashes, work dir, error and trap mes
 in the salted, erasable payload; attrs carry only non-personal facts (limits, status,
 sizes, exception type or trap code).
 
+Interrupts: while guest code runs, a per-run watchdog is called back by wasmtime at epoch checks
+(about every WATCH_TICKS * TICK_S = 50 ms, at loop heads and function entries). It enforces the
+wall-clock timeout and, for runs on the main thread, Ctrl-C: during the run a SIGINT handler
+only sets a flag, which the watchdog sees on its next call (Python runs the handler as soon as
+the main thread executes bytecode, i.e. inside the watchdog callback). The guest stops at once,
+`exec.run` records status `interrupted` with the output captured so far, and KeyboardInterrupt
+is re-raised. The callback is registered through wasmtime-py's low-level bindings (there is no
+public API in wasmtime-py 51); if they are missing, the run falls back to a single epoch deadline
+for the whole timeout, and Ctrl-C then only takes effect when the guest returns.
+
 Limits that are not enforced here, and why: disk writes inside /work are bounded only by
 fuel and time (no filesystem quota); blocking host calls are not interruptible mid-call.
 """
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import math
+import signal
 import threading
 import time
 import uuid
@@ -40,6 +52,7 @@ GUEST_LIB, GUEST_WORK = "/lib", "/work"
 TICK_S = 0.01  # epoch ticker resolution; timeouts are accurate to about one tick
 WASM_PAGE = 64 * 1024
 TAIL_BYTES = 4096  # end of each stream kept apart from the capped head (MemoryError detection)
+WATCH_TICKS = 5  # the watchdog is called back every WATCH_TICKS epoch ticks (~50 ms)
 
 
 class SandboxError(Exception):
@@ -174,6 +187,89 @@ class _Engine:
             return m
 
 
+def _deadline_bindings():
+    """wasmtime-py's ctypes bindings for the epoch-deadline callback, or None if absent."""
+    try:
+        from wasmtime import _bindings as b
+    except ImportError:
+        return None
+    needed = ("wasmtime_store_epoch_deadline_callback", "_wasmtime_store_epoch_deadline_callback",
+              "wasmtime_error_new")
+    return b if all(hasattr(b, n) for n in needed) else None
+
+
+class _Watchdog:
+    """Stops one run on timeout or Ctrl-C, from wasmtime's epoch-deadline callback.
+
+    `reason` is None while the run may continue, else "timeout" or "interrupted". A SIGINT
+    handler is installed only for a run on the main thread (the only thread Python delivers
+    signals to), and the previous handler is restored afterwards."""
+
+    def __init__(self, store, timeout_s: float):
+        self.reason: str | None = None
+        self.sigint = False
+        self.deadline = time.perf_counter() + timeout_s
+        self._old_handler = None
+        self._callback = None  # kept alive for as long as the store may call it
+        self.active = False
+        b = _deadline_bindings()
+        if b is not None:
+            try:
+                argtypes = b._wasmtime_store_epoch_deadline_callback.argtypes
+                self._b = b
+                self._callback = argtypes[1](self._check)
+                # NULL finalizer (an empty function pointer): the callback object is owned here.
+                b.wasmtime_store_epoch_deadline_callback(store.ptr(), self._callback, None, argtypes[3]())
+                self.active = True
+            except Exception:  # noqa: BLE001 - bindings changed shape: fall back, never break runs
+                self._callback = None
+        if self.active:
+            store.set_epoch_deadline(WATCH_TICKS)
+        else:
+            store.set_epoch_deadline(math.ceil(timeout_s / TICK_S) + 1)  # fallback: timeout only
+
+    def _check(self, _ctx, _env, delta, kind) -> int:
+        try:
+            if self.sigint:
+                self.reason = "interrupted"
+            elif time.perf_counter() >= self.deadline:
+                self.reason = "timeout"
+            else:
+                delta[0] = WATCH_TICKS
+                kind[0] = 0  # WASMTIME_UPDATE_DEADLINE_CONTINUE
+                return 0
+        except BaseException:  # noqa: BLE001 - never let an exception escape into wasmtime
+            self.reason = self.reason or "interrupted"
+        err = self._b.wasmtime_error_new(ctypes.create_string_buffer(f"oasis: {self.reason}".encode()))
+        return ctypes.cast(err, ctypes.c_void_p).value or 0
+
+    def _on_sigint(self, _signum, _frame) -> None:
+        self.sigint = True
+
+    def __enter__(self) -> "_Watchdog":
+        self._installed = False
+        if self.active and threading.current_thread() is threading.main_thread():
+            self._old_handler = signal.signal(signal.SIGINT, self._on_sigint)
+            self._installed = True
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._installed:
+            # None means the old handler was not set from Python: restore the default one.
+            signal.signal(signal.SIGINT, self._old_handler if self._old_handler is not None
+                          else signal.default_int_handler)
+            self._installed = False
+
+
+class _CtrlC(BaseException):
+    """Ctrl-C arrived during the run: carries the run's result to `Sandbox.run`, which records
+    it and then raises KeyboardInterrupt."""
+
+    def __init__(self, result: "RunResult"):
+        super().__init__("interrupted")
+        self.result = result
+
+
 def _guest_script(script: str) -> str:
     p = PurePosixPath(script.replace("\\", "/"))
     if not script or p.is_absolute() or ".." in p.parts or ":" in script:
@@ -240,6 +336,9 @@ class Sandbox:
         t0 = time.perf_counter()
         try:
             res = self._execute(eng, module, rt, work, argv, limits, run_id)
+        except _CtrlC as exc:  # the guest was stopped (or had just finished): record what it did
+            res = exc.result
+            interrupted = KeyboardInterrupt()
         except Exception as exc:  # host-side failure: still close the start entry
             res = self._failed(run_id, "error", exc, limits, t0)
         except BaseException as exc:  # Ctrl-C, SystemExit, ...: close the start entry, then re-raise
@@ -296,28 +395,33 @@ class Sandbox:
         store.set_wasi(wasi)
         store.set_fuel(limits.fuel)
         store.set_limits(memory_size=limits.memory_bytes)
-        store.set_epoch_deadline(math.ceil(limits.timeout_s / TICK_S) + 1)
 
         status, exit_code, trap, detail = "ok", 0, None, None
         inst = None
         t0 = time.perf_counter()
-        try:
-            linker = w.Linker(eng.engine)
-            linker.define_wasi()
-            inst = linker.instantiate(store, module)
-            inst.exports(store)["_start"](store)
-        except w.ExitTrap as e:
-            exit_code = e.code
-            status = "ok" if e.code == 0 else "exit"
-        except w.Trap as e:
-            exit_code = None
-            code = e.trap_code
-            trap = code.name if code is not None else "UNKNOWN"
-            detail = (e.message or str(e))[:2000]
-            status = {"OUT_OF_FUEL": "fuel_exhausted", "INTERRUPT": "timeout"}.get(trap, "trap")
-        except w.WasmtimeError as e:
-            exit_code, status, trap, detail = None, "error", type(e).__name__, str(e)[:2000]
+        with _Watchdog(store, limits.timeout_s) as wd:  # timeout + Ctrl-C while the guest runs
+            try:
+                linker = w.Linker(eng.engine)
+                linker.define_wasi()
+                inst = linker.instantiate(store, module)
+                inst.exports(store)["_start"](store)
+            except w.ExitTrap as e:
+                exit_code = e.code
+                status = "ok" if e.code == 0 else "exit"
+            except w.Trap as e:
+                exit_code = None
+                code = e.trap_code
+                trap = code.name if code is not None else "UNKNOWN"
+                detail = (e.message or str(e))[:2000]
+                status = {"OUT_OF_FUEL": "fuel_exhausted", "INTERRUPT": "timeout"}.get(trap, "trap")
+            except w.WasmtimeError as e:
+                exit_code, status, trap, detail = None, "error", type(e).__name__, str(e)[:2000]
         duration_ms = int((time.perf_counter() - t0) * 1000)
+        if wd.reason == "timeout":  # stopped by the watchdog: same record as an epoch INTERRUPT trap
+            exit_code, status, trap = None, "timeout", "INTERRUPT"
+            detail = f"wall-clock timeout after {limits.timeout_s} s"
+        elif wd.reason == "interrupted":
+            exit_code, status, trap, detail = None, "interrupted", "KeyboardInterrupt", "interrupted by Ctrl-C"
 
         peak = None
         if inst is not None:
@@ -330,13 +434,13 @@ class Sandbox:
             status = "memory_limit"  # the cap surfaces as a Python MemoryError, not a trap
 
         fuel_used = None
-        if status != "timeout":
+        if status not in ("timeout", "interrupted"):
             try:
                 fuel_used = limits.fuel - store.get_fuel()
             except Exception:  # noqa: BLE001
                 fuel_used = None
 
-        return RunResult(
+        res = RunResult(
             run_id=run_id, status=status, exit_code=exit_code, trap=trap, fuel_used=fuel_used,
             duration_ms=duration_ms, memory_peak_bytes=peak,
             stdout=out.text(), stderr=err.text(), stdout_size=out.size, stderr_size=err.size,
@@ -344,3 +448,6 @@ class Sandbox:
             stdout_sha256=out.h.hexdigest(), stderr_sha256=err.h.hexdigest(),
             limits=limits.to_dict(), detail=detail,
         )
+        if wd.sigint:  # also when Ctrl-C came just as the guest finished: the user asked to stop
+            raise _CtrlC(res)
+        return res
