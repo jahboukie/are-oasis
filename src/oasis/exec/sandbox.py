@@ -17,14 +17,21 @@ in the salted, erasable payload; attrs carry only non-personal facts (limits, st
 sizes, exception type or trap code).
 
 Interrupts: while guest code runs, a per-run watchdog is called back by wasmtime at epoch checks
-(about every WATCH_TICKS * TICK_S = 50 ms, at loop heads and function entries). It enforces the
-wall-clock timeout and, for runs on the main thread, Ctrl-C: during the run a SIGINT handler
-only sets a flag, which the watchdog sees on its next call (Python runs the handler as soon as
-the main thread executes bytecode, i.e. inside the watchdog callback). The guest stops at once,
-`exec.run` records status `interrupted` with the output captured so far, and KeyboardInterrupt
-is re-raised. The callback is registered through wasmtime-py's low-level bindings (there is no
-public API in wasmtime-py 51); if they are missing, the run falls back to a single epoch deadline
-for the whole timeout, and Ctrl-C then only takes effect when the guest returns.
+(at most every WATCH_TICKS * TICK_S = 50 ms, sooner as the deadline nears, at loop heads and
+function entries). It enforces the wall-clock timeout to about one tick. Python runs pending
+signal handlers as soon as the main thread executes bytecode, i.e. inside the watchdog callback,
+so for runs on the main thread (see _Watchdog for how handlers are kept from raising into ctypes):
+  * Ctrl-C, when SIGINT has Python's default handler: the guest stops at once, `exec.run`
+    records status `interrupted` with the output captured so far, and KeyboardInterrupt is
+    re-raised. Other SIGINT dispositions keep their behaviour: ignored stays ignored, a handler
+    set from C is not touched, a custom Python handler is called (promptly, from the watchdog).
+  * Any exception a Python signal handler raises during the run (e.g. SystemExit from a SIGTERM
+    handler, or KeyboardInterrupt from a custom SIGINT handler) also stops the guest; the run is
+    recorded with that exception's type (status `interrupted`, or `error` for an Exception) and
+    the very same exception is re-raised afterwards. A handler that returns lets the run go on.
+The callback is registered through wasmtime-py's low-level bindings (there is no public API in
+wasmtime-py 51); if they are missing, the run falls back to a single epoch deadline for the whole
+timeout, and signals then only take effect when the guest returns.
 
 Limits that are not enforced here, and why: disk writes inside /work are bounded only by
 fuel and time (no filesystem quota); blocking host calls are not interruptible mid-call.
@@ -52,7 +59,7 @@ GUEST_LIB, GUEST_WORK = "/lib", "/work"
 TICK_S = 0.01  # epoch ticker resolution; timeouts are accurate to about one tick
 WASM_PAGE = 64 * 1024
 TAIL_BYTES = 4096  # end of each stream kept apart from the capped head (MemoryError detection)
-WATCH_TICKS = 5  # the watchdog is called back every WATCH_TICKS epoch ticks (~50 ms)
+WATCH_TICKS = 5  # the watchdog is called back at most every WATCH_TICKS epoch ticks (~50 ms)
 
 
 class SandboxError(Exception):
@@ -198,18 +205,38 @@ def _deadline_bindings():
     return b if all(hasattr(b, n) for n in needed) else None
 
 
-class _Watchdog:
-    """Stops one run on timeout or Ctrl-C, from wasmtime's epoch-deadline callback.
+def _ticks_left(deadline: float) -> int:
+    """Epoch ticks until the next watchdog call: WATCH_TICKS, or fewer near the deadline, so the
+    timeout is enforced to about one tick rather than one watchdog period."""
+    return max(1, min(WATCH_TICKS, math.ceil((deadline - time.perf_counter()) / TICK_S)))
 
-    `reason` is None while the run may continue, else "timeout" or "interrupted". A SIGINT
-    handler is installed only for a run on the main thread (the only thread Python delivers
-    signals to), and the previous handler is restored afterwards."""
+
+class _Watchdog:
+    """Stops one run on timeout, Ctrl-C or an exception raised by a signal handler, from
+    wasmtime's epoch-deadline callback.
+
+    `reason` is None while the run may continue, else "timeout", "interrupted" (Ctrl-C) or
+    "raised" (`raised` then holds the exception, to be re-raised by the caller).
+
+    Signal handlers are touched only for a run on the main thread (the only thread Python runs
+    them on), and restored afterwards. Python runs a pending handler at the first bytecode of
+    the callback, before any `try` in it, so an exception it raised would escape into ctypes,
+    which drops it and returns an undefined value to wasmtime. Hence, during the run:
+      * Python's default SIGINT handler is replaced by `_on_sigint`, which only sets a flag;
+      * every other Python-level handler is replaced by `_defer`, which only queues the signal;
+        the callback then calls the real handler inside its `try` (`_run_pending`). A handler
+        that returns lets the run go on; one that raises stops the guest.
+      * SIG_IGN, SIG_DFL and handlers set from C (getsignal() is None: they could not be
+        restored from Python) are left alone; none of them runs Python code."""
 
     def __init__(self, store, timeout_s: float):
         self.reason: str | None = None
         self.sigint = False
+        self.raised: BaseException | None = None
         self.deadline = time.perf_counter() + timeout_s
-        self._old_handler = None
+        self._saved: dict[int, object] = {}  # signum -> the handler it had before the run
+        self._ours: dict[int, object] = {}   # signum -> the handler installed for the run
+        self._pending: list[tuple[int, object]] = []
         self._callback = None  # kept alive for as long as the store may call it
         self.active = False
         b = _deadline_bindings()
@@ -224,50 +251,94 @@ class _Watchdog:
             except Exception:  # noqa: BLE001 - bindings changed shape: fall back, never break runs
                 self._callback = None
         if self.active:
-            store.set_epoch_deadline(WATCH_TICKS)
+            store.set_epoch_deadline(_ticks_left(self.deadline))
         else:
             store.set_epoch_deadline(math.ceil(timeout_s / TICK_S) + 1)  # fallback: timeout only
 
     def _check(self, _ctx, _env, delta, kind) -> int:
         try:
+            self._run_pending()
             if self.sigint:
                 self.reason = "interrupted"
             elif time.perf_counter() >= self.deadline:
                 self.reason = "timeout"
             else:
-                delta[0] = WATCH_TICKS
+                delta[0] = _ticks_left(self.deadline)
                 kind[0] = 0  # WASMTIME_UPDATE_DEADLINE_CONTINUE
                 return 0
-        except BaseException:  # noqa: BLE001 - never let an exception escape into wasmtime
-            self.reason = self.reason or "interrupted"
+        except BaseException as exc:  # noqa: BLE001 - never let an exception escape into wasmtime
+            # A signal handler raised (SystemExit from a SIGTERM handler, ...): stop the guest
+            # and keep the exception, so the caller records it and re-raises it unchanged.
+            self.raised = self.raised or exc
+            self.reason = "raised"
         err = self._b.wasmtime_error_new(ctypes.create_string_buffer(f"oasis: {self.reason}".encode()))
         return ctypes.cast(err, ctypes.c_void_p).value or 0
 
     def _on_sigint(self, _signum, _frame) -> None:
         self.sigint = True
 
+    def _defer(self, signum, frame) -> None:
+        self._pending.append((signum, frame))
+
+    def _run_pending(self) -> None:
+        """Call the real handlers of the signals queued by `_defer`, oldest first."""
+        while self._pending:
+            signum, frame = self._pending.pop(0)
+            self._saved[signum](signum, frame)
+
+    def run_late_handlers(self) -> BaseException | None:
+        """After the run: call the handlers of signals that came after the guest's last check
+        (handlers are restored by then). Returns the first exception one raised, if any; the
+        remaining handlers still run, as each signal did arrive."""
+        first = None
+        while self._pending:
+            try:
+                self._run_pending()
+            except BaseException as exc:  # noqa: BLE001 - recorded by the caller, then re-raised
+                first = first or exc
+        return first
+
     def __enter__(self) -> "_Watchdog":
-        self._installed = False
-        if self.active and threading.current_thread() is threading.main_thread():
-            self._old_handler = signal.signal(signal.SIGINT, self._on_sigint)
-            self._installed = True
+        if not (self.active and threading.current_thread() is threading.main_thread()):
+            return self
+        for signum in sorted(signal.valid_signals()):
+            try:
+                old = signal.getsignal(signum)
+            except (ValueError, OSError):
+                continue
+            if signum == signal.SIGINT and old is signal.default_int_handler:
+                new = self._on_sigint
+            elif callable(old):  # a Python handler (SIG_IGN / SIG_DFL are not callable)
+                new = self._defer
+            else:  # SIG_IGN, SIG_DFL, or None (set from C): no Python code runs, leave alone
+                continue
+            try:
+                signal.signal(signum, new)
+            except (ValueError, OSError):
+                continue
+            self._saved[signum], self._ours[signum] = old, new
         return self
 
-    def __exit__(self, *exc) -> None:
-        if self._installed:
-            # None means the old handler was not set from Python: restore the default one.
-            signal.signal(signal.SIGINT, self._old_handler if self._old_handler is not None
-                          else signal.default_int_handler)
-            self._installed = False
+    def __exit__(self, exc_type, *_exc) -> None:
+        for signum, old in self._saved.items():
+            # A handler that changed its own signal's disposition during the run keeps it.
+            if signal.getsignal(signum) == self._ours[signum]:
+                signal.signal(signum, old)
+        if exc_type is not None:  # a host error is propagating: still deliver queued signals
+            late = self.run_late_handlers()
+            if late is not None:
+                raise late
 
 
-class _CtrlC(BaseException):
-    """Ctrl-C arrived during the run: carries the run's result to `Sandbox.run`, which records
-    it and then raises KeyboardInterrupt."""
+class _Stopped(BaseException):
+    """The run was stopped by Ctrl-C or by an exception a signal handler raised (or Ctrl-C came
+    just as it finished): carries the run's result and the exception to re-raise to
+    `Sandbox.run`, which records the result first."""
 
-    def __init__(self, result: "RunResult"):
-        super().__init__("interrupted")
+    def __init__(self, result: "RunResult", exc: BaseException):
+        super().__init__("stopped")
         self.result = result
+        self.exc = exc
 
 
 def _guest_script(script: str) -> str:
@@ -336,9 +407,9 @@ class Sandbox:
         t0 = time.perf_counter()
         try:
             res = self._execute(eng, module, rt, work, argv, limits, run_id)
-        except _CtrlC as exc:  # the guest was stopped (or had just finished): record what it did
+        except _Stopped as exc:  # the guest was stopped (or had just finished): record what it did
             res = exc.result
-            interrupted = KeyboardInterrupt()
+            interrupted = exc.exc
         except Exception as exc:  # host-side failure: still close the start entry
             res = self._failed(run_id, "error", exc, limits, t0)
         except BaseException as exc:  # Ctrl-C, SystemExit, ...: close the start entry, then re-raise
@@ -399,7 +470,7 @@ class Sandbox:
         status, exit_code, trap, detail = "ok", 0, None, None
         inst = None
         t0 = time.perf_counter()
-        with _Watchdog(store, limits.timeout_s) as wd:  # timeout + Ctrl-C while the guest runs
+        with _Watchdog(store, limits.timeout_s) as wd:  # timeout + signals while the guest runs
             try:
                 linker = w.Linker(eng.engine)
                 linker.define_wasi()
@@ -417,7 +488,12 @@ class Sandbox:
             except w.WasmtimeError as e:
                 exit_code, status, trap, detail = None, "error", type(e).__name__, str(e)[:2000]
         duration_ms = int((time.perf_counter() - t0) * 1000)
-        if wd.reason == "timeout":  # stopped by the watchdog: same record as an epoch INTERRUPT trap
+        if wd.raised is not None:  # a signal handler raised: recorded as Sandbox.run records it
+            exc = wd.raised
+            exit_code, trap = None, type(exc).__name__
+            status = "error" if isinstance(exc, Exception) else "interrupted"
+            detail = f"stopped by {type(exc).__name__} raised during the run: {exc}"[:2000]
+        elif wd.reason == "timeout":  # stopped by the watchdog: same record as an epoch INTERRUPT trap
             exit_code, status, trap = None, "timeout", "INTERRUPT"
             detail = f"wall-clock timeout after {limits.timeout_s} s"
         elif wd.reason == "interrupted":
@@ -434,7 +510,7 @@ class Sandbox:
             status = "memory_limit"  # the cap surfaces as a Python MemoryError, not a trap
 
         fuel_used = None
-        if status not in ("timeout", "interrupted"):
+        if wd.reason is None and status not in ("timeout", "interrupted"):  # else unreliable
             try:
                 fuel_used = limits.fuel - store.get_fuel()
             except Exception:  # noqa: BLE001
@@ -448,6 +524,11 @@ class Sandbox:
             stdout_sha256=out.h.hexdigest(), stderr_sha256=err.h.hexdigest(),
             limits=limits.to_dict(), detail=detail,
         )
+        late = wd.run_late_handlers()  # signals that came after the guest's last check
+        if wd.raised is not None:
+            raise _Stopped(res, wd.raised)
+        if late is not None:  # recorded with what really happened, then re-raised
+            raise _Stopped(res, late)
         if wd.sigint:  # also when Ctrl-C came just as the guest finished: the user asked to stop
-            raise _CtrlC(res)
+            raise _Stopped(res, KeyboardInterrupt())
         return res

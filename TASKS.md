@@ -6,8 +6,8 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the Phase 2 follow-ups (Ctrl-C done; next: concurrent creation of a new home), then Phase 3.**
-Last updated: 2026-12-26 by Wayfinder (on top of commit `571ae00` on `main`, https://github.com/jahboukie/are-oasis).
+**Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the Phase 2 follow-ups (Ctrl-C done incl. review fixes; next: concurrent creation of a new home), then Phase 3.**
+Last updated: 2026-12-26 by Wayfinder (on top of commit `04dd57c` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -133,6 +133,16 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       `p_f5297d314baf`); a 60 s loop now stops in < 1 s; full suite 210 passed; live replay ok
       [tests/test_sandbox_interrupt.py; m_b82eaa0e0a794d91, gotchas m_3ef26a17b01841b0]. Not covered:
       Ctrl-Break, blocking host calls, MCP shutdown stopping a running guest
+- [x] Review fixes for commit `04dd57c` (5 findings): (1) an exception raised by any signal handler
+      during a run (e.g. SystemExit from a SIGTERM handler) used to escape into ctypes at the callback's
+      first bytecode and be lost — now every Python handler is deferred during the run and called inside
+      the watchdog's `try`; the run is recorded with that exception's type and the same exception is
+      re-raised; late signals are delivered after the run; (2)+(3) only Python's default SIGINT handler is
+      replaced — SIG_IGN, custom and C-level handlers keep their behaviour; (4) watchdog period shrinks
+      near the deadline (timeout accurate to ~1 tick again); (5) test presser thread always joined.
+      Changeset `c_c33b405c4a754724` (high-risk) accepted 219/219 (gate.score seq 841), approved by the
+      user (seq 854), promoted at seq 857 (op `p_3f8f294eae2d`); full suite 219 passed; live replay ok,
+      10 changesets, 0 violations [tests/test_sandbox_interrupt.py; m_41be2ebe7ecc4c7d, gotcha m_3f8eea1c33f647a0]
 - [ ] Two processes opening a brand-new OASIS home at once can fail with `database is locked`
       (ledger `connect()` / genesis, Phase 1 code); an existing home is fine
 - [ ] Quarantined runtime installs (`.q-*`, ~76 MB each) are kept forever → audited `oasis runtime prune`
