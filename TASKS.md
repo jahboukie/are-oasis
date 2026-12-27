@@ -6,8 +6,8 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the remaining Phase 2 follow-ups (Ctrl-C and concurrent new home done; next: `oasis runtime prune`), then Phase 3.**
-Last updated: 2026-12-26 by Wayfinder (on top of commit `04dd57c` on `main`, https://github.com/jahboukie/are-oasis).
+**Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the remaining Phase 2 follow-ups (Ctrl-C, concurrent new home and `oasis runtime prune` done; next: test-suite runtime cost), then Phase 3.**
+Last updated: 2026-12-26 by Wayfinder (on top of commit `23d70e9` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -152,7 +152,16 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       Changeset `c_c2b48d36f4554297` (normal risk) accepted 228/228, promoted at seq 905 (op `p_c8a1706ab447`);
       race now 240/240 (12 × 20); full suite 228 passed; live replay ok, 11 changesets, 0 violations
       [tests/test_concurrent_home.py; m_9dcf70ac2c734691]
-- [ ] Quarantined runtime installs (`.q-*`, ~76 MB each) are kept forever → audited `oasis runtime prune`
+- [x] Quarantined runtime installs (`.q-*`, ~76 MB each) are kept forever → audited `oasis runtime prune`
+      — done: `oasis runtime prune [--dry-run]` deletes only `.q-*` trees and `.t-*` temp trees older than
+      1 h (an install may still be extracting; the runtimes root can be shared) directly under the runtimes
+      root; never the pinned install (current or legacy name), unpinned installs (listed as `kept`), files,
+      or links/junctions (links inside a pruned tree are removed, not followed); read-only files handled.
+      `runtime.prune.start` (targets, sizes, link to each `runtime.quarantine`) is recorded before deleting,
+      `runtime.prune` (removed, failed, bytes freed) after; dry runs and no-op prunes record nothing.
+      Changeset `c_f5474b6c294f4573` (high-risk) accepted 239/239 (gate.score seq 947), approved by the
+      user (seq 954), promoted at seq 957 (op `p_ca4484767e40`); full suite 239 passed; live replay ok,
+      12 changesets, 0 violations; live dry run: nothing to prune [tests/test_runtime_prune.py; m_8aa678aed5234687]
 - [ ] Test suite ~70 s (was ~10 s before L2): each real runtime install costs ~10 s (cold hashing) →
       consider a persistent per-user test runtime
 - [ ] Default fuel 2e9 is tight for odd calls (`os.listdir('/')` alone ≈ 2.1e9) → revisit with gate workloads

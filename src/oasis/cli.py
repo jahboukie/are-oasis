@@ -132,6 +132,8 @@ def cmd_runtime(args):
             _print(rt.runtimes.verify(s, args.name))
         elif c == "install":
             _print(rt.runtimes.install(s, args.archive, args.name))
+        elif c == "prune":
+            _print(rt.runtimes.prune(s, dry_run=args.dry_run))
 
 
 def cmd_exec(args):
@@ -344,6 +346,10 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--archive", help="local archive (default: download into the cache)")
         agent_opts(sp)
         sp.set_defaults(fn=cmd_runtime)
+    sp = ru.add_parser("prune", help="delete quarantined (.q-*) and abandoned temp (.t-*) runtime trees; audited")
+    sp.add_argument("--dry-run", action="store_true", help="only list what would be removed")
+    agent_opts(sp)
+    sp.set_defaults(fn=cmd_runtime)
 
     ex = sub.add_parser("exec", help="sandboxed execution (L2)").add_subparsers(dest="exec_cmd", required=True)
     sp = ex.add_parser("run", help="run Python in the WASM sandbox; every run is audited")

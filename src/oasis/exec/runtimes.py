@@ -14,9 +14,10 @@ What is checked when, and the guarantee that gives:
     runtimes directory, who could equally edit OASIS itself) can go unnoticed for at most that
     window. Any other added, removed or changed file is refused, not run.
 
-Runtimes never live in git. Fetching, installing, verifying, quarantining a broken install and
-moving a legacy-named install are audited events (`runtime.fetch`, `runtime.install`,
-`runtime.verify`, `runtime.quarantine`, `runtime.migrate`). On Windows without long paths, an
+Runtimes never live in git. Fetching, installing, verifying, quarantining a broken install,
+moving a legacy-named install and pruning discarded trees are audited events (`runtime.fetch`,
+`runtime.install`, `runtime.verify`, `runtime.quarantine`, `runtime.migrate`,
+`runtime.prune.start` + `runtime.prune`). On Windows without long paths, an
 install whose deepest file would exceed MAX_PATH is refused up front with a clear message.
 See OASIS memory m_64220b71f7ff4c79 for why this build was chosen.
 """
@@ -25,7 +26,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
+import stat
+import sys
 import time
 import uuid
 import zipfile
@@ -129,6 +133,13 @@ DIR_HASH_CHARS = 16
 MAX_PATH_WINDOWS = 259
 LONGEST_ENTRY = {"cpython-3.15.3": 91}  # longest path inside the archive, chars
 
+# Pruning: quarantined trees (.q-*, kept for inspection) and temp trees left by a crashed install
+# (.t-*). A .t-* younger than this may belong to an install still extracting, possibly from
+# another OASIS home sharing the runtimes root, so it is kept.
+PRUNE_TEMP_GRACE_S = 3600.0
+_PRUNABLE = re.compile(r"^\.([qt])-[0-9a-f]{8}$")
+_PINNED_DIR = re.compile(r"^[0-9a-f]{%d}$|^[0-9a-f]{64}$" % DIR_HASH_CHARS)
+
 
 def _long_paths_enabled() -> bool:
     if os.name != "nt":
@@ -223,6 +234,58 @@ def _safe_extract(zf: zipfile.ZipFile, target: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         with zf.open(info) as src, open(dest, "wb") as out:
             shutil.copyfileobj(src, out, 1 << 20)
+
+
+def _is_link(path: Path) -> bool:
+    """A symlink or (Windows) directory junction: never followed, never pruned."""
+    isjunction = getattr(os.path, "isjunction", None)  # Python 3.12+
+    return path.is_symlink() or bool(isjunction and isjunction(path))
+
+
+def _tree_bytes(root: Path) -> int:
+    """Size of the files under root, without following symlinks or junctions."""
+    total, stack = 0, [root]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    junction = getattr(e, "is_junction", lambda: False)()
+                    if e.is_symlink() or junction:
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(Path(e.path))
+                    else:
+                        total += e.stat(follow_symlinks=False).st_size
+        except OSError:
+            continue  # vanished or unreadable: a size estimate only
+    return total
+
+
+def _remove_tree(path: Path) -> list[str]:
+    """Delete a tree without following links inside it (shutil.rmtree removes the link itself),
+    clearing read-only bits on Windows. Returns the errors; a part removed meanwhile by someone
+    else is not an error."""
+    errors: list[str] = []
+
+    def onexc(fn, p, exc):
+        if isinstance(exc, FileNotFoundError):
+            return
+        if isinstance(exc, PermissionError):
+            try:
+                os.chmod(p, stat.S_IWRITE)
+                fn(p)
+                return
+            except FileNotFoundError:
+                return
+            except OSError as again:
+                exc = again
+        errors.append(f"{type(exc).__name__}: {exc}"[:300])
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=onexc)
+    else:  # pragma: no cover - 3.11
+        shutil.rmtree(path, onerror=lambda fn, p, info: onexc(fn, p, info[1]))
+    return errors
 
 
 @dataclass(frozen=True)
@@ -413,6 +476,80 @@ class RuntimeStore:
         rt = InstalledRuntime(name, d, wasm, d / "lib", s.wasm_sha256, s.tree_sha256)
         _VERIFIED[key] = (rt, fp, time.monotonic())
         return rt
+
+    def prune_plan(self, now: float | None = None) -> dict:
+        """What `prune` would remove (`remove`) and what it keeps on purpose (`kept`). Only
+        `.q-*` and `.t-*` directories directly under the runtimes root are ever candidates."""
+        now = time.time() if now is None else now
+        pinned = {n for s in PINNED.values()  # current and legacy names (install() migrates the latter)
+                  for n in (s.archive_sha256[:DIR_HASH_CHARS], s.archive_sha256)}
+        remove, kept = [], []
+        try:
+            entries = sorted(self.root.iterdir(), key=lambda p: p.name)
+        except FileNotFoundError:
+            entries = []
+        for p in entries:
+            m = _PRUNABLE.match(p.name)
+            if m is None:
+                if _PINNED_DIR.match(p.name) and p.name not in pinned:
+                    kept.append({"name": p.name, "reason": "install not pinned by this OASIS version "
+                                 "(another home sharing this root may use it); not pruned"})
+                continue
+            if _is_link(p) or not p.is_dir():
+                kept.append({"name": p.name, "reason": "not a plain directory (link or file); not touched"})
+                continue
+            kind = "quarantined" if m.group(1) == "q" else "temp"
+            try:
+                age = max(0.0, now - p.stat().st_mtime)
+            except FileNotFoundError:
+                continue
+            if kind == "temp" and age < PRUNE_TEMP_GRACE_S:
+                kept.append({"name": p.name, "reason": f"temp tree younger than {PRUNE_TEMP_GRACE_S:.0f} s "
+                             "(an install may still be extracting)"})
+                continue
+            item = {"name": p.name, "kind": kind, "bytes": _tree_bytes(p), "age_s": int(age)}
+            if kind == "quarantined":
+                q = self.ledger.find("runtime.quarantine", moved_to=p.name)
+                item["quarantine_seq"] = q[-1].seq if q else None  # None: quarantined by another home
+            remove.append(item)
+        return {"remove": remove, "bytes": sum(i["bytes"] for i in remove), "kept": kept}
+
+    def prune(self, session: Session, dry_run: bool = False) -> dict:
+        """Delete quarantined trees and abandoned temp trees (see prune_plan). The plan is
+        recorded as `runtime.prune.start` before anything is deleted, and the outcome as
+        `runtime.prune` (start_seq, removed, failed, bytes_freed; error texts in the payload),
+        so nothing is removed unaudited. A dry run, or a plan with nothing to remove, records
+        nothing."""
+        plan = self.prune_plan()
+        if dry_run or not plan["remove"]:
+            return {"dry_run": dry_run, "removed": [], "bytes_freed": 0, **plan}
+        start = self.ledger.append(
+            session.signer, "runtime.prune.start",
+            attrs={"targets": plan["remove"], "bytes": plan["bytes"]},
+            session_id=session.session_id,
+        )
+        removed, failed, errors, freed = [], [], {}, 0
+        for item in plan["remove"]:
+            p = self.root / item["name"]
+            try:
+                errs = [] if _is_link(p) else _remove_tree(p)  # re-checked: swapped for a link meanwhile
+            except OSError as exc:
+                errs = [f"{type(exc).__name__}: {exc}"[:300]]
+            if os.path.lexists(p):
+                failed.append(item["name"])
+                errors[item["name"]] = errs or ["still present"]
+            else:
+                removed.append(item["name"])
+                freed += item["bytes"]
+        end = self.ledger.append(
+            session.signer, "runtime.prune",
+            attrs={"start_seq": start.seq, "removed": removed, "failed": failed, "bytes_freed": freed},
+            payload={"errors": errors} if errors else None,
+            session_id=session.session_id,
+        )
+        return {"dry_run": False, "start_seq": start.seq, "seq": end.seq, "removed": removed,
+                "failed": [{"name": n, "errors": errors[n]} for n in failed], "bytes_freed": freed,
+                "kept": plan["kept"]}
 
     def list(self) -> list[dict]:
         out = []
