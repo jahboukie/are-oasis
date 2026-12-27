@@ -6,8 +6,8 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the remaining Phase 2 follow-ups (Ctrl-C, concurrent new home and `oasis runtime prune` done; next: test-suite runtime cost), then Phase 3.**
-Last updated: 2026-12-26 by Wayfinder (on top of commit `23d70e9` on `main`, https://github.com/jahboukie/are-oasis).
+**Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the remaining Phase 2 follow-ups (Ctrl-C, concurrent new home, `oasis runtime prune` and test-suite speed done; next: default fuel), then Phase 3.**
+Last updated: 2026-12-27 by Wayfinder (on top of commit `6325ac6` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -162,8 +162,18 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       Changeset `c_f5474b6c294f4573` (high-risk) accepted 239/239 (gate.score seq 947), approved by the
       user (seq 954), promoted at seq 957 (op `p_ca4484767e40`); full suite 239 passed; live replay ok,
       12 changesets, 0 violations; live dry run: nothing to prune [tests/test_runtime_prune.py; m_8aa678aed5234687]
-- [ ] Test suite ~70 s (was ~10 s before L2): each real runtime install costs ~10 s (cold hashing) →
-      consider a persistent per-user test runtime
+- [x] Test suite ~70 s (was ~10 s before L2): each real runtime install costs ~10 s (cold hashing) →
+      consider a persistent per-user test runtime — done. Measured causes: Defender scans each NEW .py/.js
+      file on first open (~10 s per fresh 594-file tree), `file_sha256` chunked reads (1.3 s vs 0.44 s per
+      full verify with `hashlib.file_digest`, also in production), and a fresh RSA key in every `FakeTSA`
+      (~25 s of setup). Fixed: `file_digest`; `wasi_install` uses a persistent `<OASIS cache>/test-runtimes`
+      (`OASIS_TEST_RUNTIMES=<dir>|fresh`), fully re-verified each session and at session end; install /
+      tamper / quarantine / migration tests use a 5-file `fake_runtime`; real pins checked from the zip in
+      memory; one fake-TSA key per process. Changeset `c_16304f686bef47a1` (high-risk) accepted 241/241
+      (gate.score seq 1003; gate 435 s → 247 s), approved by the user (seq 1010), promoted at seq 1013 (op
+      `p_011e2683d6ae`); full suite 241 passed in 90 s (was 140-363 s); live replay ok, 13 changesets,
+      0 violations [tests/conftest.py, tests/test_runtimes.py; m_c20025820b96413b]. Remaining time is
+      inherent (gate subprocess runs, MCP subprocesses, WASM sandbox runs, concurrent-home race)
 - [ ] Default fuel 2e9 is tight for odd calls (`os.listdir('/')` alone ≈ 2.1e9) → revisit with gate workloads
 
 ### Overlay & Changeset — `src/oasis/exec/overlay.py`, `changeset.py`, `paths.py`, `gate.toml`

@@ -13,9 +13,21 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 
+_KEY = None
+
+
+def _shared_key():
+    """One RSA key per test process: generating a 2048-bit key takes 0.1-0.5 s, and the `tsa`
+    fixture builds a FakeTSA for nearly every test. Each FakeTSA still issues its own certificate."""
+    global _KEY
+    if _KEY is None:
+        _KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return _KEY
+
+
 class FakeTSA:
     def __init__(self, tamper: str | None = None, eku: bool = True):
-        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.key = _shared_key()
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "OASIS Test TSA")])
         now = datetime.now(timezone.utc)
         b = (

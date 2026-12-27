@@ -1,10 +1,17 @@
-"""L2 runtimes: pinned archives, safe extraction, audited install, tamper detection at load."""
+"""L2 runtimes: pinned archives, safe extraction, audited install, tamper detection at load.
 
+Install, tamper, quarantine and migration logic is tested on `fake_runtime` (a tiny runtime pinned
+per test): the real 594-file tree costs ~10 s per fresh copy on Windows. The real archive is
+checked against every pin in memory, and the shared real install (`wasi_install`) is read-only."""
+
+import hashlib
 import io
 import zipfile
+from pathlib import PurePosixPath
 
 import pytest
 
+from oasis.canonical import canonical, sha256_hex
 from oasis.exec import runtimes
 from oasis.exec.runtimes import RuntimeError_, RuntimeStore, _safe_extract
 
@@ -56,47 +63,67 @@ def test_install_refuses_unpinned_archive(rt, agent, tmp_path):
     assert not any((tmp_path / "runtimes").glob("*/python.wasm"))
 
 
-def test_install_is_audited_and_idempotent(wasi_install, rt, agent):
-    from oasis.config import Config
-    from oasis.runtime import Oasis
-
-    res = wasi_install["result"]
+def test_install_is_audited_and_idempotent(fake_runtime, rt, agent, tmp_path):
+    name, s = fake_runtime["name"], fake_runtime["spec"]
+    store = RuntimeStore(rt.ledger, tmp_path / "runtimes")
+    res = store.install(agent, fake_runtime["archive"], name)
     assert res["installed"] is True
-    with Oasis(cfg=Config(home=wasi_install["home"], tsa_urls=["http://fake-tsa.test"])) as o:
-        e = o.ledger.entry(res["seq"])
-    assert e.action == "runtime.install" and e.agent == "Installer"
-    assert e.attrs["archive_sha256"] == runtimes.spec().archive_sha256
-    assert e.attrs["tree_sha256"] == runtimes.spec().tree_sha256
+    e = rt.ledger.entry(res["seq"])
+    assert e.action == "runtime.install" and e.agent == "Tester" and e.attrs["runtime"] == name
+    assert e.attrs["archive_sha256"] == s.archive_sha256 and e.attrs["tree_sha256"] == s.tree_sha256
+    assert (store._dir(s) / "lib" / "python3.15" / "keyword.py").read_bytes() == \
+        fake_runtime["files"]["lib/python3.15/keyword.py"]
 
-    store = RuntimeStore(rt.ledger, wasi_install["root"])
     head = rt.ledger.head().seq
-    again = store.install(agent, wasi_install["archive"])
-    assert again["installed"] is False
+    again = store.install(agent, fake_runtime["archive"], name)
+    assert again["installed"] is False and again["reason"] == "already installed"
     assert rt.ledger.head().seq == head  # nothing new installed, nothing recorded
 
 
-def test_tampered_runtime_is_refused(wasi_install, rt):
+def test_the_real_archive_matches_every_pin():
+    """Checked from the zip in memory: no 594-file copy on disk for Defender to scan."""
+    archive = runtimes.cached_archive()
+    if archive is None:
+        pytest.skip("CPython WASI runtime not in the download cache; run `oasis runtime fetch`")
+    s = runtimes.spec()
+    assert archive.stat().st_size == s.archive_size and runtimes.file_sha256(archive) == s.archive_sha256
+    with zipfile.ZipFile(archive) as zf:
+        files = {PurePosixPath(i.filename).as_posix(): hashlib.sha256(zf.read(i)).hexdigest()
+                 for i in zf.infolist() if not i.is_dir()}
+    assert files["python.wasm"] == s.wasm_sha256 and len(files) == 594
+    assert sha256_hex(canonical(files)) == s.tree_sha256
+
+
+def test_the_shared_real_runtime_is_installed_and_verified(wasi_install, rt, agent):
+    res = wasi_install["result"]
+    assert res["installed"] is True or res["reason"] == "already installed"  # persistent: reused
     store = RuntimeStore(rt.ledger, wasi_install["root"])
-    rt_dir = store.get().path
+    assert store.get(reverify=True).tree_sha256 == runtimes.spec().tree_sha256
+    head = rt.ledger.head().seq
+    assert store.install(agent, wasi_install["archive"])["installed"] is False
+    assert rt.ledger.head().seq == head
+
+
+def test_tampered_runtime_is_refused(fake_runtime, rt, agent, tmp_path):
+    name = fake_runtime["name"]
+    store = RuntimeStore(rt.ledger, tmp_path / "runtimes")
+    store.install(agent, fake_runtime["archive"], name)
+    rt_dir = store.get(name).path
     planted = rt_dir / "lib" / "python3.15" / "sitecustomize.py"
     wasm = rt_dir / "python.wasm"
     original = wasm.read_bytes()
-    try:
-        planted.write_text("print('pwned')")
-        with pytest.raises(RuntimeError_, match="pinned tree"):
-            store.get()  # stat fingerprint changed -> full verify, no reverify flag needed
-        planted.unlink()
-        store.get(reverify=True)
 
-        flipped = bytearray(original)
-        flipped[-1] ^= 0xFF
-        wasm.write_bytes(bytes(flipped))
-        with pytest.raises(RuntimeError_, match="python.wasm"):
-            store.get()
-    finally:
-        planted.unlink(missing_ok=True)
-        wasm.write_bytes(original)
-    store.get(reverify=True)  # shared runtime is intact again for other tests
+    planted.write_text("print('pwned')")
+    with pytest.raises(RuntimeError_, match="pinned tree"):
+        store.get(name)  # stat fingerprint changed -> full verify, no reverify flag needed
+    planted.unlink()
+    store.get(name, reverify=True)
+
+    flipped = bytearray(original)
+    flipped[-1] ^= 0xFF
+    wasm.write_bytes(bytes(flipped))
+    with pytest.raises(RuntimeError_, match="python.wasm"):
+        store.get(name)
 
 
 def test_fetch_uses_a_timeout_and_is_audited(rt, agent, tmp_path, monkeypatch):
@@ -122,55 +149,55 @@ def test_fetch_uses_a_timeout_and_is_audited(rt, agent, tmp_path, monkeypatch):
     assert e.action == "runtime.fetch" and e.agent == "Tester" and e.attrs["downloaded"] is False
 
 
-def test_same_size_edit_with_restored_mtime_is_caught_by_periodic_full_verify(wasi_install, rt, monkeypatch):
+def test_same_size_edit_with_restored_mtime_is_caught_by_periodic_full_verify(fake_runtime, rt, agent,
+                                                                              tmp_path, monkeypatch):
     import os
 
-    store = RuntimeStore(rt.ledger, wasi_install["root"])
-    target = store.get(reverify=True).lib / "python3.15" / "keyword.py"
+    name = fake_runtime["name"]
+    store = RuntimeStore(rt.ledger, tmp_path / "runtimes")
+    store.install(agent, fake_runtime["archive"], name)
+    target = store.get(name, reverify=True).lib / "python3.15" / "keyword.py"
     original, st = target.read_bytes(), target.stat()
-    try:
-        target.write_bytes(original.replace(b"kwlist", b"KWLIST", 1))  # same length
-        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
-        monkeypatch.setattr(runtimes, "FULL_VERIFY_MAX_AGE_S", 0.0)
-        with pytest.raises(RuntimeError_, match="pinned tree"):
-            store.get()
-    finally:
-        target.write_bytes(original)
-        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
-    store.get(reverify=True)
+    target.write_bytes(original.replace(b"kwlist", b"KWLIST", 1))  # same length
+    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+    monkeypatch.setattr(runtimes, "FULL_VERIFY_MAX_AGE_S", 0.0)
+    with pytest.raises(RuntimeError_, match="pinned tree"):
+        store.get(name)
 
 
-def test_broken_install_is_quarantined_and_replaced(wasi_install, rt, agent, tmp_path):
+def test_broken_install_is_quarantined_and_replaced(fake_runtime, rt, agent, tmp_path):
+    name = fake_runtime["name"]
     root = tmp_path / "runtimes"
     store = RuntimeStore(rt.ledger, root)
-    partial = store._dir(runtimes.spec())
+    partial = store._dir(fake_runtime["spec"])
     (partial / "lib").mkdir(parents=True)  # e.g. killed mid-way, or python.wasm deleted
     with pytest.raises(RuntimeError_, match="not installed"):
-        store.get()
+        store.get(name)
 
-    res = store.install(agent, wasi_install["archive"])
+    res = store.install(agent, fake_runtime["archive"], name)
     assert res["installed"] is True and "quarantined" in res
     q = rt.ledger.tail(5, None, "runtime.quarantine")
     assert len(q) == 1 and q[0].agent == "Tester"
     assert rt.ledger.entry(res["seq"]).attrs["replaced_broken"] == q[0].attrs["moved_to"]
     assert (root / q[0].attrs["moved_to"] / "lib").is_dir()  # kept for inspection
-    store.get(reverify=True)
+    store.get(name, reverify=True)
 
 
-def test_concurrent_install_reuses_the_winner(wasi_install, rt, agent, tmp_path, monkeypatch):
+def test_concurrent_install_reuses_the_winner(fake_runtime, rt, agent, tmp_path, monkeypatch):
+    name = fake_runtime["name"]
     root = tmp_path / "runtimes"
     store = RuntimeStore(rt.ledger, root)
     real_replace = runtimes.os.replace
 
     def racing_replace(src, dst):
-        # Another installer puts an identical tree at dst first (simulated by moving ours,
-        # which avoids hashing a second cold 76 MB copy), so our own rename then fails.
+        # Another installer puts an identical tree at dst first (simulated by moving ours),
+        # so our own rename then fails.
         real_replace(src, dst)
         raise FileExistsError(183, "Cannot create a file when that file already exists", str(dst))
 
     monkeypatch.setattr(runtimes.os, "replace", racing_replace)
     head = rt.ledger.head().seq
-    res = store.install(agent, wasi_install["archive"])
+    res = store.install(agent, fake_runtime["archive"], name)
     assert res["installed"] is False and res["reason"] == "installed concurrently"
     assert rt.ledger.head().seq == head
     assert not list(root.glob(".t-*"))
@@ -204,23 +231,20 @@ def test_too_deep_runtimes_dir_is_refused_up_front(wasi_install, rt, agent, tmp_
     runtimes.check_path_length(deep)  # with long paths enabled, depth is not limited
 
 
-def test_legacy_directory_name_is_migrated(wasi_install, rt, agent):
+def test_legacy_directory_name_is_migrated(fake_runtime, rt, agent, tmp_path):
     import os
 
-    store = RuntimeStore(rt.ledger, wasi_install["root"])
-    s = runtimes.spec()
+    name, s = fake_runtime["name"], fake_runtime["spec"]
+    store = RuntimeStore(rt.ledger, tmp_path / "runtimes")
+    store.install(agent, fake_runtime["archive"], name)
     final, legacy = store._dir(s), store._legacy_dir(s)
     os.replace(final, legacy)  # simulate an install made before the short names
-    try:
-        with pytest.raises(RuntimeError_, match="not installed"):
-            store.get()
-        res = store.install(agent, wasi_install["archive"])
-        assert res["installed"] is False and res["reason"].startswith("migrated")
-        m = rt.ledger.tail(5, None, "runtime.migrate")
-        assert len(m) == 1 and m[0].attrs["from"] == legacy.name and m[0].attrs["to"] == final.name
-        assert final.is_dir() and not legacy.exists()
-        assert store.install(agent, wasi_install["archive"])["reason"] == "already installed"
-    finally:
-        if legacy.exists() and not final.exists():
-            os.replace(legacy, final)
-    store.get(reverify=True)
+    with pytest.raises(RuntimeError_, match="not installed"):
+        store.get(name)
+    res = store.install(agent, fake_runtime["archive"], name)
+    assert res["installed"] is False and res["reason"].startswith("migrated")
+    m = rt.ledger.tail(5, None, "runtime.migrate")
+    assert len(m) == 1 and m[0].attrs["from"] == legacy.name and m[0].attrs["to"] == final.name
+    assert final.is_dir() and not legacy.exists()
+    assert store.install(agent, fake_runtime["archive"], name)["reason"] == "already installed"
+    store.get(name, reverify=True)
