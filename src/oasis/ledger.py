@@ -10,7 +10,9 @@ Design rules (see PLAN.md §2, L0):
   * `attrs` hold small, non-personal facts needed to verify or index the ledger
     (public keys, ids, kinds, tool names). They are part of the signed body.
   * Appends are serialised with BEGIN IMMEDIATE, so any number of processes (MCP server,
-    hook processes, CLI) can write to the same ledger safely.
+    hook processes, CLI) can write to the same ledger safely, including several processes
+    opening a brand-new home at the same moment (WAL switch, system key and genesis are all
+    race-safe).
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Iterator
@@ -136,11 +139,42 @@ def _row_to_entry(r: tuple) -> Entry:
     return Entry(r[0], r[1], r[2], r[3], r[4], r[5], r[6], json.loads(r[7]), r[8], r[9], r[10], r[11], r[12], r[13])
 
 
-def connect(path, synchronous: str = "FULL") -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path), timeout=30, isolation_level=None, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute(f"PRAGMA synchronous={synchronous}")
-    conn.execute("PRAGMA busy_timeout=30000")
+LOCK_TIMEOUT_S = 30  # how long any OASIS connection waits for another process's lock
+
+
+def _busy(exc: sqlite3.OperationalError) -> bool:
+    return (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def _use_wal(conn: sqlite3.Connection, timeout_s: float) -> None:
+    """Switch to WAL, waiting for other processes. Turning a brand-new database into WAL needs
+    an exclusive lock, and SQLite does not use the busy timeout for it: when several processes
+    open a new OASIS home at once, the losers get 'database is locked' at once, or SQLite just
+    keeps the old journal mode. So retry, with backoff, until the database is in WAL mode."""
+    deadline = time.monotonic() + timeout_s
+    pause = 0.005
+    while True:
+        try:
+            if str(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower() == "wal":
+                return
+        except sqlite3.OperationalError as exc:
+            if not _busy(exc):
+                raise
+        if time.monotonic() >= deadline:
+            raise LedgerError(f"could not switch the database to WAL mode within {timeout_s} s")
+        time.sleep(pause)
+        pause = min(pause * 2, 0.1)
+
+
+def connect(path, synchronous: str = "FULL", timeout_s: float = LOCK_TIMEOUT_S) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), timeout=timeout_s, isolation_level=None, check_same_thread=False)
+    try:
+        _use_wal(conn, timeout_s)
+        conn.execute(f"PRAGMA synchronous={synchronous}")
+        conn.execute(f"PRAGMA busy_timeout={int(timeout_s * 1000)}")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -159,11 +193,8 @@ class Ledger:
         with self._lock:
             if self.conn.execute("SELECT 1 FROM entries WHERE seq = 0").fetchone():
                 return
-            signer = (
-                self.keystore.load(SYSTEM_AGENT)
-                if self.keystore.exists(SYSTEM_AGENT)
-                else self.keystore.create(SYSTEM_AGENT)
-            )
+            # Several processes may open a new home at once: all must sign with the one key.
+            signer = self.keystore.load_or_create(SYSTEM_AGENT)
             instance_id = uuid.uuid4().hex
             try:
                 self.append(

@@ -6,7 +6,7 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the Phase 2 follow-ups (Ctrl-C done incl. review fixes; next: concurrent creation of a new home), then Phase 3.**
+**Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the remaining Phase 2 follow-ups (Ctrl-C and concurrent new home done; next: `oasis runtime prune`), then Phase 3.**
 Last updated: 2026-12-26 by Wayfinder (on top of commit `04dd57c` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
@@ -143,8 +143,15 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       Changeset `c_c33b405c4a754724` (high-risk) accepted 219/219 (gate.score seq 841), approved by the
       user (seq 854), promoted at seq 857 (op `p_3f8f294eae2d`); full suite 219 passed; live replay ok,
       10 changesets, 0 violations [tests/test_sandbox_interrupt.py; m_41be2ebe7ecc4c7d, gotcha m_3f8eea1c33f647a0]
-- [ ] Two processes opening a brand-new OASIS home at once can fail with `database is locked`
-      (ledger `connect()` / genesis, Phase 1 code); an existing home is fine
+- [x] Two processes opening a brand-new OASIS home at once can fail with `database is locked`
+      (ledger `connect()` / genesis, Phase 1 code); an existing home is fine — reproduced 12/120 failures
+      (8 processes × 15 rounds) at `PRAGMA journal_mode=WAL` (SQLite ignores busy_timeout for the WAL switch),
+      then a system-key `FileExistsError`. Fixed: `connect()` retries the WAL switch with backoff (30 s
+      deadline → `LedgerError`); keys published whole (temp + hard link, O_EXCL fallback) and shared via
+      `KeyStore.load_or_create` (genesis + registration); `enter` accepts losing a same-name registration race.
+      Changeset `c_c2b48d36f4554297` (normal risk) accepted 228/228, promoted at seq 905 (op `p_c8a1706ab447`);
+      race now 240/240 (12 × 20); full suite 228 passed; live replay ok, 11 changesets, 0 violations
+      [tests/test_concurrent_home.py; m_9dcf70ac2c734691]
 - [ ] Quarantined runtime installs (`.q-*`, ~76 MB each) are kept forever → audited `oasis runtime prune`
 - [ ] Test suite ~70 s (was ~10 s before L2): each real runtime install costs ~10 s (cold hashing) →
       consider a persistent per-user test runtime

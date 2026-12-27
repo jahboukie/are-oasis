@@ -95,9 +95,9 @@ class Identity:
         if self.get(name) is not None:
             raise IdentityError(f"agent name {name!r} is already taken")
 
-        ks = self.ledger.keystore
-        # A key without a registry row can only be left over from a failed registration.
-        signer = ks.load(name) if ks.exists(name) else ks.create(name)
+        # A key without a registry row is left over from a failed registration, or is being
+        # registered by another process right now; either way there is one key per name.
+        signer = self.ledger.keystore.load_or_create(name)
 
         def _insert(c: sqlite3.Connection, e: Entry) -> None:
             c.execute(
@@ -130,7 +130,14 @@ class Identity:
         """Enter OASIS under a self-chosen name, registering it on first use."""
         info = self.get(name)
         if info is None:
-            info = self.register(name, kind, parent, model)
+            try:
+                info = self.register(name, kind, parent, model)
+            except IdentityError:
+                # Another process (e.g. a hook and the MCP server on a new home) registered
+                # this name first: enter the now-registered identity, as if it had existed.
+                info = self.get(name)
+                if info is None:
+                    raise
         if info["status"] != "active":
             raise IdentityError(f"agent {info['name']!r} is {info['status']}")
         signer = self.ledger.keystore.load(info["name"])
