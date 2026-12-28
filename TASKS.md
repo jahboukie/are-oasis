@@ -7,7 +7,7 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
 **Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the remaining Phase 2 follow-ups (Ctrl-C, concurrent new home, `oasis runtime prune` and test-suite speed done; next: default fuel), then Phase 3.**
-Last updated: 2026-12-27 by Wayfinder (on top of commit `6325ac6` on `main`, https://github.com/jahboukie/are-oasis).
+Last updated: 2026-12-27 by Wayfinder (on top of commit `bc09812` on `main`, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -174,6 +174,23 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
       `p_011e2683d6ae`); full suite 241 passed in 90 s (was 140-363 s); live replay ok, 13 changesets,
       0 violations [tests/conftest.py, tests/test_runtimes.py; m_c20025820b96413b]. Remaining time is
       inherent (gate subprocess runs, MCP subprocesses, WASM sandbox runs, concurrent-home race)
+- [x] Review fixes for commits `6325ac6` (prune) and `bc09812` (test speed), from two independent
+      sub-agent reviews: (1) POSIX: the read-only retry chmod-ed THROUGH a symlink (an outside 0o600 file
+      became 0o200) and retried os.open with one argument (TypeError escaped the prune) — now POSIX
+      directories are made writable first without following links, and Windows retries only
+      unlink/rmdir after clearing that entry's own read-only bit; (2) Python 3.11 has no isjunction:
+      junctions went undetected and a junction loop hung planning — links now detected from lstat
+      (S_ISLNK / reparse-point attribute); (3) `.t-*` age now = newest mtime anywhere in the tree;
+      (4) the `runtime.prune` outcome is always written (exceptions, Ctrl-C → `interrupted`);
+      (5) `install()` re-checks a broken install before quarantining (another installer may have
+      repaired it); tests: fake runtime zip has directory entries + extraction test (real archive
+      extraction was no longer covered), shared-runtime test accepts `installed concurrently`
+      (flaky with two sessions), damage found at session start is a warning and leftovers are pruned.
+      Not done: replay flagging a `runtime.prune.start` with no outcome if that ledger append fails.
+      Changeset `c_c2bfe706326e4f5a` (high-risk) accepted 251/252 (the POSIX-only test is skipped on
+      Windows; gate.score seq 1120), approved by the user (seq 1128), promoted at seq 1131 (op
+      `p_28255bd8a693`); full suite 251 passed, 1 skipped (92 s); live replay ok, 14 changesets,
+      0 violations [tests/test_runtime_prune.py, tests/test_runtimes.py; m_2720e3f4b6d249f0]
 - [ ] Default fuel 2e9 is tight for odd calls (`os.listdir('/')` alone ≈ 2.1e9) → revisit with gate workloads
 
 ### Overlay & Changeset — `src/oasis/exec/overlay.py`, `changeset.py`, `paths.py`, `gate.toml`

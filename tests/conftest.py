@@ -48,7 +48,28 @@ def _test_runtimes_root(tmp_path_factory) -> Path:
     where = os.environ.get("OASIS_TEST_RUNTIMES")
     if where == "fresh":
         return tmp_path_factory.mktemp("runtimes")
-    return Path(where) if where else runtimes.cache_dir() / "test-runtimes"
+    return Path(where).resolve() if where else runtimes.cache_dir() / "test-runtimes"
+
+
+def prepare_shared_runtime(o: Oasis, session, archive: Path, name: str | None = None) -> dict:
+    """Prune what earlier sessions left in the shared runtimes root (quarantined trees, temp trees
+    of killed installs: `oasis runtime prune` rules), then install or re-verify the runtime. A
+    damaged shared install is quarantined and replaced by install(); since a test or a killed
+    session must have changed it, that is reported as a warning instead of passing silently."""
+    import warnings
+
+    from oasis.exec import runtimes
+
+    name = name or runtimes.DEFAULT_RUNTIME
+    o.runtimes.prune(session)
+    result = o.runtimes.install(session, archive, name)  # reuses an intact install
+    if result.get("quarantined"):
+        warnings.warn(
+            f"the shared test runtime {name} in {o.runtimes.root} was damaged (changed by an earlier "
+            f"test session?); it was quarantined as {Path(result['quarantined']).name} and reinstalled",
+            stacklevel=2,
+        )
+    return result
 
 
 @pytest.fixture(scope="session")
@@ -57,7 +78,8 @@ def wasi_install(tmp_path_factory):
     installed or re-verified by an agent of a throwaway instance. Skips if the archive is not
     cached. Tests must treat it as read-only (it may be shared with other sessions): tamper,
     quarantine and migration tests use `fake_runtime`. At the end of the session it is verified
-    in full again, so a test that changed it fails loudly instead of breaking later sessions."""
+    in full again, so a test that changed it fails loudly instead of breaking later sessions;
+    damage found at the start (left by a killed session) is a warning (prepare_shared_runtime)."""
     from oasis.exec import runtimes
 
     archive = runtimes.cached_archive()
@@ -66,9 +88,19 @@ def wasi_install(tmp_path_factory):
     root = _test_runtimes_root(tmp_path_factory)
     home = tmp_path_factory.mktemp("installer") / ".oasis"
     with Oasis(cfg=Config(home=home, tsa_urls=["http://fake-tsa.test"], runtimes_root=root)) as o:
-        result = o.runtimes.install(o.enter("Installer"), archive)  # reuses an intact install
+        result = prepare_shared_runtime(o, o.enter("Installer"), archive)
         yield {"root": root, "home": home, "archive": archive, "result": result}
         o.runtimes.get(reverify=True)  # raises if a test left the shared runtime changed
+
+
+def real_archive() -> Path:
+    """The cached real runtime archive, or skip (for tests that need only the archive)."""
+    from oasis.exec import runtimes
+
+    archive = runtimes.cached_archive()
+    if archive is None:
+        pytest.skip("CPython WASI runtime not in the download cache; run `oasis runtime fetch`")
+    return archive
 
 
 FAKE_RUNTIME = "fake-runtime-1"
@@ -78,7 +110,9 @@ FAKE_RUNTIME = "fake-runtime-1"
 def fake_runtime(tmp_path, monkeypatch):
     """A tiny runtime (5 files, same layout as the real one) pinned for this test only, for testing
     install, verification, quarantine and migration without extracting the real 594-file tree.
-    Pins are computed here from the bytes, independently of the code under test."""
+    Like the real archive it also has directory entries, one of them for an empty directory
+    (which the tree digest does not cover). Pins are computed here from the bytes,
+    independently of the code under test."""
     import hashlib
     import zipfile
 
@@ -94,6 +128,8 @@ def fake_runtime(tmp_path, monkeypatch):
     }
     archive = tmp_path / "fake-runtime.zip"
     with zipfile.ZipFile(archive, "w") as zf:
+        for d in ("lib/", "lib/python3.15/", "lib/python3.15/site-packages/"):
+            zf.writestr(d, b"")  # directory entries, as in the real archive (60 of them)
         for name, data in files.items():
             zf.writestr(name, data)
     data = archive.read_bytes()

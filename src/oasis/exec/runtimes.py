@@ -133,8 +133,10 @@ MAX_PATH_WINDOWS = 259
 LONGEST_ENTRY = {"cpython-3.15.3": 91}  # longest path inside the archive, chars
 
 # Pruning: quarantined trees (.q-*, kept for inspection) and temp trees left by a crashed install
-# (.t-*). A .t-* younger than this may belong to an install still extracting, possibly from
-# another OASIS home sharing the runtimes root, so it is kept.
+# (.t-*). A .t-* written to (anywhere in it) more recently than this may belong to an install
+# still extracting, possibly from another OASIS home sharing the runtimes root, so it is kept.
+# An install paused for longer (e.g. a sleeping machine) can lose its temp tree; it then fails
+# its pin check instead of installing anything wrong.
 PRUNE_TEMP_GRACE_S = 3600.0
 _PRUNABLE = re.compile(r"^\.([qt])-[0-9a-f]{8}$")
 _PINNED_DIR = re.compile(r"^[0-9a-f]{%d}$|^[0-9a-f]{64}$" % DIR_HASH_CHARS)
@@ -235,43 +237,97 @@ def _safe_extract(zf: zipfile.ZipFile, target: Path) -> None:
             shutil.copyfileobj(src, out, 1 << 20)
 
 
+def _st_is_link(st: os.stat_result) -> bool:
+    """From an lstat result: a symlink, or on Windows any reparse point (directory junctions
+    included). Works on Python 3.11, which has no os.path.isjunction / DirEntry.is_junction."""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0)
+                                            & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def _is_link(path: Path) -> bool:
-    """A symlink or (Windows) directory junction: never followed, never pruned."""
-    isjunction = getattr(os.path, "isjunction", None)  # Python 3.12+
-    return path.is_symlink() or bool(isjunction and isjunction(path))
+    """A symlink or (Windows) junction / reparse point: never followed, never pruned."""
+    try:
+        return _st_is_link(os.lstat(path))
+    except FileNotFoundError:
+        return False
 
 
-def _tree_bytes(root: Path) -> int:
-    """Size of the files under root, without following symlinks or junctions."""
-    total, stack = 0, [root]
+def _tree_stats(root: Path) -> tuple[int, float]:
+    """(total file size, newest mtime of any entry) under root, root included, without following
+    symlinks or junctions (so a link loop cannot make it run away)."""
+    total, newest, stack = 0, 0.0, [root]
+    try:
+        newest = os.lstat(root).st_mtime
+    except OSError:
+        pass
     while stack:
         try:
             with os.scandir(stack.pop()) as it:
                 for e in it:
-                    junction = getattr(e, "is_junction", lambda: False)()
-                    if e.is_symlink() or junction:
+                    st = e.stat(follow_symlinks=False)
+                    newest = max(newest, st.st_mtime)
+                    if _st_is_link(st):
                         continue
-                    if e.is_dir(follow_symlinks=False):
+                    if stat.S_ISDIR(st.st_mode):
                         stack.append(Path(e.path))
                     else:
-                        total += e.stat(follow_symlinks=False).st_size
+                        total += st.st_size
         except OSError:
-            continue  # vanished or unreadable: a size estimate only
-    return total
+            continue  # vanished or unreadable: an estimate only
+    return total, newest
+
+
+def _tree_bytes(root: Path) -> int:
+    return _tree_stats(root)[0]
+
+
+def _make_writable(p: str) -> None:
+    """Windows: clear the read-only attribute of p itself, never of what a link points to."""
+    if _is_link(Path(p)):
+        if sys.version_info >= (3, 13):  # follow_symlinks=False is supported on Windows from 3.13
+            os.chmod(p, stat.S_IWRITE, follow_symlinks=False)
+        return
+    os.chmod(p, stat.S_IWRITE)
+
+
+def _unlock_dirs(root: Path) -> None:
+    """POSIX: removing an entry needs write and search permission on the directory holding it,
+    so give the owner rwx on every real directory of the tree first (read-only or 0o000 trees).
+    Links are never followed or chmod-ed. A directory swapped for a link between the lstat and
+    the chmod would be followed: someone able to do that can write to the runtimes root, and so
+    could equally edit OASIS itself."""
+    stack = [str(root)]
+    while stack:
+        d = stack.pop()
+        try:
+            st = os.lstat(d)
+            if _st_is_link(st) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if stat.S_IMODE(st.st_mode) & stat.S_IRWXU != stat.S_IRWXU:
+                os.chmod(d, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
+            with os.scandir(d) as it:
+                stack.extend(e.path for e in it if e.is_dir(follow_symlinks=False))
+        except OSError:
+            continue  # rmtree reports what really could not be removed
 
 
 def _remove_tree(path: Path) -> list[str]:
-    """Delete a tree without following links inside it (shutil.rmtree removes the link itself),
-    clearing read-only bits on Windows. Returns the errors; a part removed meanwhile by someone
-    else is not an error."""
+    """Delete a tree without following links inside it (shutil.rmtree removes the link itself).
+    Read-only entries: on POSIX the directories are made writable first (_unlock_dirs); on
+    Windows a failed unlink/rmdir is retried once after clearing that entry's own read-only
+    attribute. Nothing else is retried, and nothing is chmod-ed through a link. Returns the
+    errors; a part removed meanwhile by someone else is not an error. On Windows,
+    shutil.rmtree cannot rule out a directory being swapped for a junction while it runs
+    (shutil.rmtree.avoids_symlink_attacks is False); that needs write access to the runtimes
+    root, which already allows editing what OASIS runs."""
     errors: list[str] = []
 
     def onexc(fn, p, exc):
         if isinstance(exc, FileNotFoundError):
             return
-        if isinstance(exc, PermissionError):
+        if isinstance(exc, PermissionError) and os.name == "nt" and fn in (os.unlink, os.remove, os.rmdir):
             try:
-                os.chmod(p, stat.S_IWRITE)
+                _make_writable(p)
                 fn(p)
                 return
             except FileNotFoundError:
@@ -280,6 +336,8 @@ def _remove_tree(path: Path) -> list[str]:
                 exc = again
         errors.append(f"{type(exc).__name__}: {exc}"[:300])
 
+    if os.name != "nt":
+        _unlock_dirs(path)
     if sys.version_info >= (3, 12):
         shutil.rmtree(path, onexc=onexc)
     else:  # pragma: no cover - 3.11
@@ -413,7 +471,11 @@ class RuntimeStore:
                 )
             quarantined = None
             if broken is not None and final.exists():
-                quarantined = self._quarantine(session, name, final, broken)
+                try:  # another process may have replaced the broken install while we extracted
+                    rt = self.get(name, reverify=True)
+                    return {"installed": False, "reason": "installed concurrently", **rt.to_dict()}
+                except RuntimeError_:
+                    quarantined = self._quarantine(session, name, final, broken)
             try:
                 os.replace(tmp, final)
             except OSError:
@@ -498,15 +560,18 @@ class RuntimeStore:
                 kept.append({"name": p.name, "reason": "not a plain directory (link or file); not touched"})
                 continue
             kind = "quarantined" if m.group(1) == "q" else "temp"
-            try:
-                age = max(0.0, now - p.stat().st_mtime)
-            except FileNotFoundError:
-                continue
+            size, newest = _tree_stats(p)
+            if not newest:
+                continue  # vanished meanwhile
+            # age = since the last write ANYWHERE in the tree (a directory's own mtime does not
+            # change when files deeper down are written); a timestamp in the future (another
+            # machine's clock on a shared root) counts as age 0, i.e. young
+            age = max(0.0, now - newest)
             if kind == "temp" and age < PRUNE_TEMP_GRACE_S:
-                kept.append({"name": p.name, "reason": f"temp tree younger than {PRUNE_TEMP_GRACE_S:.0f} s "
-                             "(an install may still be extracting)"})
+                kept.append({"name": p.name, "reason": f"temp tree written to less than {PRUNE_TEMP_GRACE_S:.0f} s "
+                             "ago (an install may still be extracting)"})
                 continue
-            item = {"name": p.name, "kind": kind, "bytes": _tree_bytes(p), "age_s": int(age)}
+            item = {"name": p.name, "kind": kind, "bytes": size, "age_s": int(age)}
             if kind == "quarantined":
                 q = self.ledger.find("runtime.quarantine", moved_to=p.name)
                 item["quarantine_seq"] = q[-1].seq if q else None  # None: quarantined by another home
@@ -517,7 +582,10 @@ class RuntimeStore:
         """Delete quarantined trees and abandoned temp trees (see prune_plan). The plan is
         recorded as `runtime.prune.start` before anything is deleted, and the outcome as
         `runtime.prune` (start_seq, removed, failed, bytes_freed; error texts in the payload),
-        so nothing is removed unaudited. A dry run, or a plan with nothing to remove, records
+        so nothing is removed unaudited. The outcome is written even when a removal raises or the
+        prune is interrupted (then `interrupted` is true and the interruption is re-raised): it
+        is read from the disk afterwards, so each target is `removed` (gone) or `failed` (still
+        there; a later prune retries it). A dry run, or a plan with nothing to remove, records
         nothing."""
         plan = self.prune_plan()
         if dry_run or not plan["remove"]:
@@ -527,25 +595,38 @@ class RuntimeStore:
             attrs={"targets": plan["remove"], "bytes": plan["bytes"]},
             session_id=session.session_id,
         )
-        removed, failed, errors, freed = [], [], {}, 0
-        for item in plan["remove"]:
-            p = self.root / item["name"]
-            try:
-                errs = [] if _is_link(p) else _remove_tree(p)  # re-checked: swapped for a link meanwhile
-            except OSError as exc:
-                errs = [f"{type(exc).__name__}: {exc}"[:300]]
-            if os.path.lexists(p):
-                failed.append(item["name"])
-                errors[item["name"]] = errs or ["still present"]
-            else:
-                removed.append(item["name"])
-                freed += item["bytes"]
-        end = self.ledger.append(
-            session.signer, "runtime.prune",
-            attrs={"start_seq": start.seq, "removed": removed, "failed": failed, "bytes_freed": freed},
-            payload={"errors": errors} if errors else None,
-            session_id=session.session_id,
-        )
+        errors: dict[str, list[str]] = {}
+        interrupted = False
+        try:
+            for item in plan["remove"]:
+                p = self.root / item["name"]
+                try:
+                    errs = [] if _is_link(p) else _remove_tree(p)  # re-checked: swapped for a link meanwhile
+                except Exception as exc:  # noqa: BLE001 - recorded, and the other targets still go
+                    errs = [f"{type(exc).__name__}: {exc}"[:300]]
+                if errs:
+                    errors[item["name"]] = errs
+        except BaseException:
+            interrupted = True
+            raise
+        finally:
+            removed, failed, freed = [], [], 0
+            for item in plan["remove"]:
+                if os.path.lexists(self.root / item["name"]):
+                    failed.append(item["name"])
+                    errors.setdefault(item["name"], ["still present" if not interrupted else "not attempted"])
+                else:
+                    removed.append(item["name"])
+                    freed += item["bytes"]
+            errors = {n: e for n, e in errors.items() if n in failed}
+            attrs = {"start_seq": start.seq, "removed": removed, "failed": failed, "bytes_freed": freed}
+            if interrupted:
+                attrs["interrupted"] = True
+            end = self.ledger.append(
+                session.signer, "runtime.prune", attrs=attrs,
+                payload={"errors": errors} if errors else None,
+                session_id=session.session_id,
+            )
         return {"dry_run": False, "start_seq": start.seq, "seq": end.seq, "removed": removed,
                 "failed": [{"name": n, "errors": errors[n]} for n in failed], "bytes_freed": freed,
                 "kept": plan["kept"]}

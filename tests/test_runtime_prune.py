@@ -34,8 +34,10 @@ def quarantined(store, agent):
 
 
 def age(path, seconds):
+    """Make every entry of the tree look last written `seconds` ago (deepest first)."""
     t = time.time() - seconds
-    os.utime(path, (t, t))
+    for p in sorted(path.rglob("*"), key=lambda p: -len(p.parts)) + [path]:
+        os.utime(p, (t, t))
 
 
 def link_dir(target, link):
@@ -108,7 +110,7 @@ def test_everything_else_is_left_alone(store, agent):
     assert res["removed"] == [] and "start_seq" not in res  # nothing to do: nothing recorded
     assert sorted(p.name for p in store.root.rglob("*")) == before
     kept = {k["name"]: k["reason"] for k in res["kept"]}
-    assert "not pinned" in kept[unpinned.name] and "younger" in kept[young.name]
+    assert "not pinned" in kept[unpinned.name] and "written to less than" in kept[young.name]
     assert "not a plain directory" in kept[".q-feedface"]
     assert pinned.name not in kept and legacy.name not in kept and not any(p.name in kept for p in odd)
 
@@ -169,12 +171,122 @@ def test_a_tree_removed_concurrently_counts_as_removed(store, agent, monkeypatch
     real = runtimes._remove_tree
 
     def racing(path):
-        real(path)  # another prune got there first
-        return real(path) if path.exists() else []
+        real(path)  # another prune got there first...
+        return real(path)  # ...so ours finds nothing: not an error
 
     monkeypatch.setattr(runtimes, "_remove_tree", racing)
     res = store.prune(agent)
     assert res["removed"] == [q.name] and res["failed"] == []
+
+
+def test_the_outcome_is_recorded_even_when_a_removal_raises(store, rt, agent, monkeypatch):
+    first, second = tree(store.root / ".q-00000001"), tree(store.root / ".q-00000002")
+    real = runtimes._remove_tree
+
+    def remove(path):
+        if path.name == first.name:
+            raise TypeError("open() missing required argument 'flags'")  # what the old retry raised
+        return real(path)
+
+    monkeypatch.setattr(runtimes, "_remove_tree", remove)
+    res = store.prune(agent)
+    assert res["removed"] == [second.name] and not second.exists()
+    assert res["failed"] == [{"name": first.name, "errors": ["TypeError: open() missing required argument 'flags'"]}]
+    end = rt.ledger.entry(res["seq"])
+    assert end.action == "runtime.prune" and end.attrs["failed"] == [first.name]
+
+
+def test_an_interrupted_prune_still_records_its_outcome(store, rt, agent, monkeypatch):
+    first, second = tree(store.root / ".q-00000001"), tree(store.root / ".q-00000002")
+
+    def interrupted(path):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runtimes, "_remove_tree", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        store.prune(agent)
+    end = rt.ledger.tail(1)[0]
+    assert end.action == "runtime.prune" and end.attrs["interrupted"] is True
+    assert end.attrs["removed"] == [] and end.attrs["failed"] == [first.name, second.name]
+    assert rt.ledger.entry(end.attrs["start_seq"]).action == "runtime.prune.start"
+
+
+# ---------------------------------------------------------------- read-only trees and links (review fixes)
+def test_only_deletions_are_retried_and_an_error_never_escapes(tmp_path, monkeypatch):
+    """shutil.rmtree reports failures of os.open / os.scandir / os.lstat too; retrying those with
+    one argument used to raise TypeError out of the prune."""
+    d = tree(tmp_path / ".q-00000001")
+
+    def failing_rmtree(path, onexc=None, onerror=None):
+        for fn in (os.open, os.scandir, os.lstat):
+            exc = PermissionError(13, "Permission denied", str(path))
+            if onexc is not None:
+                onexc(fn, str(path), exc)
+            else:
+                onerror(fn, str(path), (PermissionError, exc, None))
+
+    monkeypatch.setattr(runtimes.shutil, "rmtree", failing_rmtree)
+    errs = runtimes._remove_tree(d)
+    assert len(errs) == 3 and all(e.startswith("PermissionError") for e in errs)
+
+
+def test_links_and_junctions_are_detected_without_python_3_12_helpers(store, agent, tmp_path, monkeypatch):
+    """Python 3.11 has no os.path.isjunction: detection must not depend on it."""
+    monkeypatch.delattr(os.path, "isjunction", raising=False)
+    outside = tree(tmp_path / "outside", {"big.bin": b"z" * 5000})
+    store.root.mkdir(parents=True)
+    top = store.root / ".q-0badc0de"
+    link_dir(outside, top)
+    assert runtimes._is_link(top) and not runtimes._is_link(outside)
+    res = store.prune(agent, dry_run=True)
+    assert res["remove"] == [] and any(k["name"] == top.name for k in res["kept"])
+
+
+def test_a_link_loop_inside_a_tree_is_neither_followed_nor_endless(store, agent):
+    q = tree(store.root / ".q-00000001", {"a/f.txt": b"0123456789"})
+    link_dir(q, q / "a" / "loop1")
+    link_dir(q / "a", q / "a" / "loop2")
+    t = time.perf_counter()
+    plan = store.prune_plan()
+    assert time.perf_counter() - t < 5 and plan["remove"][0]["bytes"] == 10
+    assert store.prune(agent)["removed"] == [q.name] and not q.exists()
+
+
+def test_a_temp_tree_written_to_recently_is_kept_even_if_its_top_dir_is_old(store, agent):
+    t = tree(store.root / ".t-0000abcd", {"lib/deep/a.py": b"a"})
+    age(t, PRUNE_TEMP_GRACE_S + 3600)  # all old ...
+    (t / "lib" / "deep" / "b.py").write_bytes(b"b")  # ... then the install writes deep down
+    for d in (t / "lib" / "deep", t / "lib", t):
+        os.utime(d, (time.time() - 2 * PRUNE_TEMP_GRACE_S,) * 2)  # directory times still old
+    res = store.prune(agent)
+    assert res["removed"] == [] and t.exists()
+    assert any(k["name"] == t.name and "written to" in k["reason"] for k in res["kept"])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only attribute retry")
+def test_the_windows_retry_never_clears_read_only_through_a_link(tmp_path):
+    target = tmp_path / "private.txt"
+    target.write_text("k")
+    os.chmod(target, stat.S_IREAD)
+    link = tmp_path / "link.txt"
+    os.symlink(target, link)
+    runtimes._make_writable(str(link))
+    assert not os.stat(target).st_mode & stat.S_IWRITE  # the target is still read-only
+    os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory permissions")
+def test_posix_read_only_dirs_are_removed_without_touching_link_targets(store, agent, tmp_path):
+    secret = tmp_path / "secret"
+    secret.write_text("k")
+    os.chmod(secret, 0o600)
+    q = tree(store.root / ".q-00000001", {"lib/x.py": b"x", "deny/y": b"y"})
+    os.symlink(secret, q / "lib" / "key-link")
+    os.chmod(q / "lib", 0o555)
+    os.chmod(q / "deny", 0o000)
+    res = store.prune(agent)
+    assert res["removed"] == [q.name] and res["failed"] == [] and not q.exists()
+    assert stat.S_IMODE(os.stat(secret).st_mode) == 0o600
 
 
 # ---------------------------------------------------------------- CLI
