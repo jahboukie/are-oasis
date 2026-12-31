@@ -181,6 +181,22 @@ def cmd_ingest(args):
                 sys.exit(1)
 
 
+def cmd_parse(args):
+    with _rt(args) as rt:
+        s = _session(rt, args)
+        if args.parse_cmd == "file":
+            res = rt.parse.parse(s, args.sha256, parser=args.parser, engine=args.engine)
+            _print(res.to_dict())
+        elif args.parse_cmd == "library":
+            res = rt.parse.parse_library_path(s, args.library_path, parser=args.parser, engine=args.engine)
+            _print(res.to_dict())
+        elif args.parse_cmd == "parsers":
+            _print({"parsers": rt.parse._all_parsers() if hasattr(rt.parse, '_all_parsers') else []})
+        elif args.parse_cmd == "list":
+            from .parsers import list_parsers
+            _print({"parsers": list_parsers()})
+
+
 def cmd_exec(args):
     from .exec.sandbox import Limits
 
@@ -415,6 +431,25 @@ def build_parser() -> argparse.ArgumentParser:
     ig.choices["get"].set_defaults(fn=cmd_ingest)
     ig.choices["file"].set_defaults(fn=cmd_ingest)
     ig.choices["dir"].set_defaults(fn=cmd_ingest)
+
+    pa = sub.add_parser("parse", help="document parsing (L3): run parsers in sandbox or host").add_subparsers(
+        dest="parse_cmd", required=True)
+    sp = pa.add_parser("file", help="parse a file from the library by its SHA-256")
+    sp.add_argument("sha256", help="SHA-256 hash of the file")
+    sp.add_argument("--parser", help="parser name (e.g. csv, pdf, docx, xlsx, eml); auto-detected if omitted")
+    sp.add_argument("--engine", default="wasm", choices=["wasm", "host"], help="execution engine")
+    sp = pa.add_parser("library", help="parse a file by its library path")
+    sp.add_argument("library_path", help="library path, e.g. documents/pdf/ab/abc123")
+    sp.add_argument("--parser", help="parser name (auto-detected if omitted)")
+    sp.add_argument("--engine", default="wasm", choices=["wasm", "host"], help="execution engine")
+    sp = pa.add_parser("list", help="list available parsers")
+    sp = pa.add_parser("parsers", help="alias for list")
+    for sp in pa.choices.values():
+        agent_opts(sp)
+    pa.choices["file"].set_defaults(fn=cmd_parse)
+    pa.choices["library"].set_defaults(fn=cmd_parse)
+    pa.choices["list"].set_defaults(fn=cmd_parse)
+    pa.choices["parsers"].set_defaults(fn=cmd_parse)
 
     ex = sub.add_parser("exec", help="sandboxed execution (L2)").add_subparsers(dest="exec_cmd", required=True)
     sp = ex.add_parser("run", help="run Python in the WASM sandbox; every run is audited")

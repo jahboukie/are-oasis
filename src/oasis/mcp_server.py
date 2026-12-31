@@ -568,6 +568,69 @@ def library_get(
         return {"sha256": sha256, "path": str(path)}
     raise Refused(f"file not found in library: {sha256}")
 
+
+# ---------------------------------------------------------------------------- L3: parsing
+class ParseFileRequest(BaseModel):
+    sha256: str = Field(description="SHA-256 hash of the file to parse")
+    parser: str | None = Field(None, description="parser name (csv, pdf, docx, xlsx, eml); auto-detected if omitted")
+    engine: str = Field("wasm", description="execution engine: wasm (sandbox) or host")
+
+
+class ParseLibraryRequest(BaseModel):
+    library_path: str = Field(description="library path, e.g. documents/pdf/ab/abc123")
+    parser: str | None = Field(None, description="parser name (auto-detected if omitted)")
+    engine: str = Field("wasm", description="execution engine: wasm (sandbox) or host")
+
+
+@mcp.tool()
+@_refusing
+def parse_file(
+    sha256: str,
+    parser: str | None = None,
+    engine: str = "wasm",
+    session: str | None = None,
+) -> dict:
+    """Parse a file from the content-addressed library. Runs the document parser
+    (PDF, DOCX, XLSX, CSV, EML) in the WASM sandbox by default; use engine="host"
+    for in-process parsing. Records a `parse.file` ledger event. Returns the
+    ParseResult with extracted text, structure, and locators."""
+    with _lock:
+        s = _session(session)
+        parse_engine = rt().parse
+    if engine not in ("wasm", "host"):
+        raise Refused(f"engine must be 'wasm' or 'host', got {engine!r}")
+    result = parse_engine.parse(s, sha256, parser=parser, engine=engine)
+    return result.to_dict()
+
+
+@mcp.tool()
+@_refusing
+def parse_library(
+    library_path: str,
+    parser: str | None = None,
+    engine: str = "wasm",
+    session: str | None = None,
+) -> dict:
+    """Parse a file from the library by its library path
+    (e.g. documents/pdf/ab/abc123). See parse_file for details."""
+    with _lock:
+        s = _session(session)
+        parse_engine = rt().parse
+    if engine not in ("wasm", "host"):
+        raise Refused(f"engine must be 'wasm' or 'host', got {engine!r}")
+    result = parse_engine.parse_library_path(s, library_path, parser=parser, engine=engine)
+    return result.to_dict()
+
+
+@mcp.tool()
+def parse_parsers(session: str | None = None) -> dict:
+    """List available document parsers with their supported extensions."""
+    with _lock:
+        _session(session)
+        from .parsers import list_parsers
+    return {"parsers": list_parsers()}
+
+
 # ---------------------------------------------------------------------------- L2: changesets
 class FileChange(BaseModel):
     path: str = Field(description="repository-relative POSIX path, e.g. src/oasis/x.py")

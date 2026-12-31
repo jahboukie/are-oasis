@@ -23,6 +23,7 @@ class Oasis:
         self._gate = None
         self._promoter = None
         self._ingestor = None
+        self._parse = None
 
     @property
     def runtimes(self):
@@ -66,6 +67,15 @@ class Oasis:
         if self._ingestor is None:
             self._ingestor = Ingestor(self.ledger, self.cfg)
         return self._ingestor
+
+    @property
+    def parse(self):
+        """Document parsing (L3): runs parsers in the sandbox or host."""
+        if self._parse is None:
+            from .parse import ParseEngine
+
+            self._parse = ParseEngine(self.ledger, self.sandbox, self.ingest)
+        return self._parse
 
     @property
     def sandbox(self):
