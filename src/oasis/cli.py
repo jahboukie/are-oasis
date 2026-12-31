@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
 
 def _print(obj) -> None:
@@ -134,6 +135,50 @@ def cmd_runtime(args):
             _print(rt.runtimes.install(s, args.archive, args.name))
         elif c == "prune":
             _print(rt.runtimes.prune(s, dry_run=args.dry_run))
+
+
+def cmd_ingest(args):
+    with _rt(args) as rt:
+        s = _session(rt, args)
+        c = args.ingest_cmd
+        if c == "file":
+            res = rt.ingest.ingest_file(s, Path(args.path).resolve())
+            _print({
+                "sha256": res.sha256,
+                "size": res.size,
+                "family": res.family,
+                "subfolder": res.subfolder,
+                "library_path": str(res.library_path),
+                "is_archive": res.is_archive,
+                "extracted_count": len(res.extracted),
+            })
+        elif c == "dir":
+            results = rt.ingest.ingest_directory(s, Path(args.path).resolve(), recursive=args.recursive)
+            _print({
+                "ingested": len(results),
+                "files": [
+                    {
+                        "sha256": r.sha256,
+                        "size": r.size,
+                        "family": r.family,
+                        "subfolder": r.subfolder,
+                        "library_path": str(r.library_path),
+                        "is_archive": r.is_archive,
+                        "extracted_count": len(r.extracted),
+                    }
+                    for r in results
+                ],
+            })
+        elif c == "list":
+            files = rt.ingest.list_library(args.family, args.subfolder)
+            _print({"count": len(files), "files": files})
+        elif c == "get":
+            path = rt.ingest.get_file_path(args.sha256)
+            if path:
+                _print({"sha256": args.sha256, "path": str(path)})
+            else:
+                _print({"error": "not found"})
+                sys.exit(1)
 
 
 def cmd_exec(args):
@@ -350,6 +395,26 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true", help="only list what would be removed")
     agent_opts(sp)
     sp.set_defaults(fn=cmd_runtime)
+
+    ig = sub.add_parser("ingest", help="file ingestion and library (L3)").add_subparsers(
+        dest="ingest_cmd", required=True)
+    sp = ig.add_parser("file", help="ingest a single file")
+    sp.add_argument("path", help="path to the file")
+    sp = ig.add_parser("dir", help="ingest all files in a directory")
+    sp.add_argument("path", help="path to the directory")
+    sp.add_argument("--recursive", action="store_true", default=True, help="recurse into subdirectories")
+    sp.add_argument("--no-recursive", dest="recursive", action="store_false", help="do not recurse")
+    sp = ig.add_parser("list", help="list files in the library")
+    sp.add_argument("--family", help="filter by family (e.g. documents, spreadsheets)")
+    sp.add_argument("--subfolder", help="filter by subfolder (e.g. pdf, csv)")
+    sp = ig.add_parser("get", help="get the absolute path to a file by its SHA-256")
+    sp.add_argument("sha256", help="SHA-256 hash of the file")
+    for sp in ig.choices.values():
+        agent_opts(sp)
+    ig.choices["list"].set_defaults(fn=cmd_ingest)
+    ig.choices["get"].set_defaults(fn=cmd_ingest)
+    ig.choices["file"].set_defaults(fn=cmd_ingest)
+    ig.choices["dir"].set_defaults(fn=cmd_ingest)
 
     ex = sub.add_parser("exec", help="sandboxed execution (L2)").add_subparsers(dest="exec_cmd", required=True)
     sp = ex.add_parser("run", help="run Python in the WASM sandbox; every run is audited")

@@ -450,6 +450,124 @@ def sandbox_run(
         _maybe_anchor()
 
 
+
+# ---------------------------------------------------------------------------- L3: ingestion & file library
+class IngestFileRequest(BaseModel):
+    path: str = Field(description="absolute path to the file to ingest")
+
+class IngestDirectoryRequest(BaseModel):
+    path: str = Field(description="absolute path to the directory to ingest")
+    recursive: bool = Field(True, description="recurse into subdirectories")
+
+class LibraryListRequest(BaseModel):
+    family: str | None = Field(None, description="filter by family (e.g. documents, spreadsheets)")
+    subfolder: str | None = Field(None, description="filter by subfolder (e.g. pdf, csv)")
+
+class LibraryGetRequest(BaseModel):
+    sha256: str = Field(description="SHA-256 hash of the file to locate")
+
+@mcp.tool()
+@_refusing
+def ingest_file(
+    path: str,
+    session: str | None = None,
+) -> dict:
+    """Ingest a single file into the content-addressed library. The file is hashed (SHA-256),
+    stored once read-only under library/<family>/<ext>/<sha256[:2]>/<sha256>, and an
+    `ingest.file` ledger event is recorded. Archives (ZIP) are unpacked recursively; each
+    extracted entry becomes its own ingested file. Returns the ingestion result."""
+    with _lock:
+        s = _session(session)
+        ingestor = rt().ingest
+    path_obj = Path(path)
+    if not path_obj.is_absolute():
+        raise Refused(f"path must be absolute: {path}")
+    if not path_obj.exists():
+        raise Refused(f"file not found: {path}")
+    res = ingestor.ingest_file(s, path_obj)
+    return {
+        "sha256": res.sha256,
+        "size": res.size,
+        "family": res.family,
+        "subfolder": res.subfolder,
+        "library_path": str(res.library_path),
+        "is_archive": res.is_archive,
+        "extracted": [
+            {
+                "sha256": r.sha256,
+                "size": r.size,
+                "family": r.family,
+                "subfolder": r.subfolder,
+                "library_path": str(r.library_path),
+                "is_archive": r.is_archive,
+            }
+            for r in res.extracted
+        ],
+    }
+
+@mcp.tool()
+@_refusing
+def ingest_directory(
+    path: str,
+    recursive: bool = True,
+    session: str | None = None,
+) -> dict:
+    """Ingest all files in a directory into the content-addressed library. Each file is
+    hashed, deduplicated, and stored with an `ingest.file` ledger event. Archives are
+    unpacked recursively. Returns a summary of all ingested files."""
+    with _lock:
+        s = _session(session)
+        ingestor = rt().ingest
+    path_obj = Path(path)
+    if not path_obj.is_absolute():
+        raise Refused(f"path must be absolute: {path}")
+    if not path_obj.exists():
+        raise Refused(f"directory not found: {path}")
+    results = ingestor.ingest_directory(s, path_obj, recursive=recursive)
+    return {
+        "ingested": len(results),
+        "files": [
+            {
+                "sha256": r.sha256,
+                "size": r.size,
+                "family": r.family,
+                "subfolder": r.subfolder,
+                "library_path": str(r.library_path),
+                "is_archive": r.is_archive,
+                "extracted_count": len(r.extracted),
+            }
+            for r in results
+        ],
+    }
+
+@mcp.tool()
+def library_list(
+    family: str | None = None,
+    subfolder: str | None = None,
+    session: str | None = None,
+) -> dict:
+    """List files in the content-addressed library, optionally filtered by family and subfolder.
+    Returns files with their SHA-256, size, family, subfolder, and library path."""
+    with _lock:
+        _session(session)
+        ingestor = rt().ingest
+    files = ingestor.list_library(family, subfolder)
+    return {"count": len(files), "files": files}
+
+@mcp.tool()
+def library_get(
+    sha256: str,
+    session: str | None = None,
+) -> dict:
+    """Get the absolute path to a file in the library by its SHA-256 hash."""
+    with _lock:
+        _session(session)
+        ingestor = rt().ingest
+    path = ingestor.get_file_path(sha256)
+    if path:
+        return {"sha256": sha256, "path": str(path)}
+    raise Refused(f"file not found in library: {sha256}")
+
 # ---------------------------------------------------------------------------- L2: changesets
 class FileChange(BaseModel):
     path: str = Field(description="repository-relative POSIX path, e.g. src/oasis/x.py")

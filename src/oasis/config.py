@@ -61,8 +61,12 @@ class Config:
     def overlays_dir(self) -> Path:
         return self.home / "overlays"
 
+    @property
+    def library_dir(self) -> Path:
+        return self.home / "library"
+
     def ensure_dirs(self) -> None:
-        for d in (self.home, self.keys_dir, self.anchors_dir):
+        for d in (self.home, self.keys_dir, self.anchors_dir, self.library_dir):
             d.mkdir(parents=True, exist_ok=True)
 
 

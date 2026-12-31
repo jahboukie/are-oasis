@@ -6,8 +6,8 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 2 → 3 — Phase 2 exit criteria met (container fallback deferred to Phase 3); next: the remaining Phase 2 follow-ups (Ctrl-C, concurrent new home, `oasis runtime prune` and test-suite speed done; next: default fuel), then Phase 3.**
-Last updated: 2026-12-27 by Wayfinder (on top of commit `bc09812` on `main`, https://github.com/jahboukie/are-oasis).
+**Current phase: 3 — Phase 2 exit criteria met; Phase 3 in progress: ingest + library hierarchy done (changeset c_acf518b4b93f4943, promoted at seq 1182, 269/269 tests). Next: parsers (PDF, DOCX, XLSX, CSV, EML) in the L2 sandbox.**
+Last updated: 2026-12-29 by Wayfinder (on top of changeset c_acf518b4b93f4943, promoted op p_011a5092f63e, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -295,8 +295,8 @@ Dogfood: from the end of this phase, all further changes to OASIS's own code pas
 ## Phase 3 — L3 Ingestion & File Library
 
 Exit: library + parsers for PDF, DOCX, XLSX, CSV, EML; exercises graded. Dogfood: OASIS's own docs are the first corpus.
-- [ ] Content-addressed, read-only ingest (`ingest.file` ledger event, sha256 identity, dedup)
-- [ ] Library hierarchy `library/<family>/<ext>/` incl. `unknown/<ext>/`; archives unpacked into own entries
+- [x] Content-addressed, read-only ingest (`ingest.file` ledger event, sha256 identity, dedup) — changeset c_acf518b4b93f4943, promoted seq 1182, 269/269 tests [tests/test_ingest.py]
+- [x] Library hierarchy `library/<family>/<ext>/` incl. `unknown/<ext>/`; archives unpacked into own entries — changeset c_acf518b4b93f4943, promoted seq 1182 [src/oasis/ingest.py]
 - [ ] Parsers run inside the L2 sandbox; emit text, structure, locators (page / cell / line)
 - [ ] Container runner for native PowerShell/bash scripts, if any parser or exercise needs one (deferred from
       Phase 2; decide WSL vs Docker with the user first) [m_f89be96b915440bb]

@@ -5,6 +5,7 @@ from __future__ import annotations
 from .anchor import Anchorer
 from .config import Config, load_config
 from .identity import Identity, Session
+from .ingest import Ingestor
 from .ledger import Ledger
 from .memory import MemoryEngine
 
@@ -21,6 +22,7 @@ class Oasis:
         self._changesets = None
         self._gate = None
         self._promoter = None
+        self._ingestor = None
 
     @property
     def runtimes(self):
@@ -57,6 +59,13 @@ class Oasis:
 
             self._promoter = Promoter(self.ledger, self.changesets, self.gate)
         return self._promoter
+
+    @property
+    def ingest(self):
+        """File ingestion and library (L3)."""
+        if self._ingestor is None:
+            self._ingestor = Ingestor(self.ledger, self.cfg)
+        return self._ingestor
 
     @property
     def sandbox(self):
