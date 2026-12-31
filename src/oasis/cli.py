@@ -197,6 +197,83 @@ def cmd_parse(args):
             _print({"parsers": list_parsers()})
 
 
+def cmd_training(args):
+    with _rt(args) as rt:
+        s = _session(rt, args)
+        t = rt.training
+        c = args.training_cmd
+        if c == "define":
+            res = t.define_exercise(
+                s, args.exercise_id, args.file_sha256, args.task, args.ground_truth,
+                scoring=args.scoring, threshold=args.threshold, parser=args.parser,
+            )
+            _print({
+                "exercise_id": res.exercise_id,
+                "file_sha256": res.file_sha256,
+                "family": res.family,
+                "subfolder": res.subfolder,
+                "task": res.task,
+                "scoring": res.scoring,
+                "threshold": res.threshold,
+                "defined_by": res.defined_by,
+                "defined_seq": res.defined_seq,
+            })
+        elif c == "answer":
+            res = t.submit_answer(s, args.exercise_id, args.answer)
+            _print({
+                "exercise_id": res.exercise_id,
+                "score": res.score,
+                "passed": res.passed,
+                "threshold": res.threshold,
+                "scoring": res.scoring,
+                "detail": res.detail,
+            })
+        elif c == "list":
+            exs = t.list_exercises()
+            _print({
+                "count": len(exs),
+                "exercises": [
+                    {
+                        "exercise_id": e.exercise_id,
+                        "file_sha256": e.file_sha256,
+                        "family": e.family,
+                        "subfolder": e.subfolder,
+                        "task": e.task,
+                        "scoring": e.scoring,
+                        "threshold": e.threshold,
+                        "defined_by": e.defined_by,
+                        "defined_seq": e.defined_seq,
+                    }
+                    for e in exs
+                ],
+            })
+        elif c == "show":
+            e = t.get_exercise(args.exercise_id)
+            if e is None:
+                _print({"error": f"no such exercise: {args.exercise_id}"})
+                sys.exit(1)
+            _print({
+                "exercise_id": e.exercise_id,
+                "file_sha256": e.file_sha256,
+                "family": e.family,
+                "subfolder": e.subfolder,
+                "task": e.task,
+                "ground_truth": e.ground_truth,
+                "scoring": e.scoring,
+                "threshold": e.threshold,
+                "parser": e.parser,
+                "defined_by": e.defined_by,
+                "defined_seq": e.defined_seq,
+            })
+        elif c == "scores":
+            scores = t.scores_for_exercise(args.exercise_id)
+            _print({"exercise_id": args.exercise_id, "scores": scores})
+        elif c == "agent-scores":
+            agent = args.agent or s.agent
+            scores = t.scores_by_agent(agent)
+            _print({"agent": agent, "scores": scores})
+
+
 def cmd_exec(args):
     from .exec.sandbox import Limits
 
@@ -450,6 +527,40 @@ def build_parser() -> argparse.ArgumentParser:
     pa.choices["library"].set_defaults(fn=cmd_parse)
     pa.choices["list"].set_defaults(fn=cmd_parse)
     pa.choices["parsers"].set_defaults(fn=cmd_parse)
+
+    tr = sub.add_parser("training", help="training ground (L3): graded exercises with ground truth").add_subparsers(
+        dest="training_cmd", required=True)
+    sp = tr.add_parser("define", help="define a new training exercise")
+    sp.add_argument("exercise_id", help="exercise id, e.g. csv-total-001")
+    sp.add_argument("file_sha256", help="SHA-256 of the library file to work on")
+    sp.add_argument("task", help="task description, e.g. 'Total the Amount column'")
+    sp.add_argument("ground_truth", help="expected answer")
+    sp.add_argument("--scoring", default="exact", choices=["exact", "contains", "fuzzy", "numeric"],
+                    help="scoring method")
+    sp.add_argument("--threshold", type=float, default=0.90, help="pass threshold (0-1)")
+    sp.add_argument("--parser", help="parser name (auto-detected if omitted)")
+    sp = tr.add_parser("answer", help="submit an answer to an exercise")
+    sp.add_argument("exercise_id", help="exercise id")
+    sp.add_argument("answer", help="the agent's answer")
+    sp = tr.add_parser("list", help="list all defined exercises")
+    sp = tr.add_parser("show", help="show one exercise")
+    sp.add_argument("exercise_id")
+    sp = tr.add_parser("scores", help="all scores for an exercise")
+    sp.add_argument("exercise_id")
+    sp = tr.add_parser("agent-scores", help="all scores by an agent")
+    sp.add_argument("--agent", help="agent name (default: acting agent)")
+    sp.set_defaults(fn=cmd_training)
+    # agent_opts is NOT applied to agent-scores: it already has its own --agent
+    for sp in tr.choices.values():
+        if sp.prog.split()[-1] == "agent-scores":
+            continue  # already has its own --agent
+        agent_opts(sp)
+    tr.choices["define"].set_defaults(fn=cmd_training)
+    tr.choices["answer"].set_defaults(fn=cmd_training)
+    tr.choices["list"].set_defaults(fn=cmd_training)
+    tr.choices["show"].set_defaults(fn=cmd_training)
+    tr.choices["scores"].set_defaults(fn=cmd_training)
+    tr.choices["agent-scores"].set_defaults(fn=cmd_training)
 
     ex = sub.add_parser("exec", help="sandboxed execution (L2)").add_subparsers(dest="exec_cmd", required=True)
     sp = ex.add_parser("run", help="run Python in the WASM sandbox; every run is audited")

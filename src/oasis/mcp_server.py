@@ -631,6 +631,183 @@ def parse_parsers(session: str | None = None) -> dict:
     return {"parsers": list_parsers()}
 
 
+# ---------------------------------------------------------------------------- L3: training ground
+class TrainingDefineRequest(BaseModel):
+    exercise_id: str = Field(description="exercise id, e.g. csv-total-001")
+    file_sha256: str = Field(description="SHA-256 of the library file to work on")
+    task: str = Field(description="task description, e.g. 'Total the Amount column'")
+    ground_truth: str = Field(description="expected answer")
+    scoring: str = Field("exact", description="scoring method: exact, contains, fuzzy, numeric")
+    threshold: float = Field(0.90, description="pass threshold (0-1)")
+    parser: str | None = Field(None, description="parser name (auto-detected if omitted)")
+
+
+class TrainingAnswerRequest(BaseModel):
+    exercise_id: str = Field(description="exercise id")
+    answer: str = Field(description="the agent's answer")
+
+
+class TrainingListRequest(BaseModel):
+    pass
+
+
+class TrainingShowRequest(BaseModel):
+    exercise_id: str = Field(description="exercise id")
+
+
+class TrainingScoresRequest(BaseModel):
+    exercise_id: str = Field(description="exercise id")
+
+
+class TrainingAgentScoresRequest(BaseModel):
+    agent: str | None = Field(None, description="agent name (default: acting agent)")
+
+
+@mcp.tool()
+@_refusing
+def training_define(
+    exercise_id: str,
+    file_sha256: str,
+    task: str,
+    ground_truth: str,
+    scoring: str = "exact",
+    threshold: float = 0.90,
+    parser: str | None = None,
+    session: str | None = None,
+) -> dict:
+    """Define a new training exercise. The exercise references a file already
+    in the content-addressed library, a task description, ground truth answer,
+    a scoring method (exact/contains/fuzzy/numeric) and a pass threshold.
+    Records a `training.define` ledger event."""
+    with _lock:
+        s = _session(session)
+        training_engine = rt().training
+    if scoring not in ("exact", "contains", "fuzzy", "numeric"):
+        raise Refused(f"scoring must be one of exact/contains/fuzzy/numeric, got {scoring!r}")
+    if not (0.0 <= threshold <= 1.0):
+        raise Refused("threshold must be between 0 and 1")
+    result = training_engine.define_exercise(
+        s, exercise_id, file_sha256, task, ground_truth,
+        scoring=scoring, threshold=threshold, parser=parser,
+    )
+    return {
+        "exercise_id": result.exercise_id,
+        "file_sha256": result.file_sha256,
+        "family": result.family,
+        "subfolder": result.subfolder,
+        "task": result.task,
+        "ground_truth": result.ground_truth,
+        "scoring": result.scoring,
+        "threshold": result.threshold,
+        "parser": result.parser,
+        "defined_by": result.defined_by,
+        "defined_seq": result.defined_seq,
+    }
+
+
+@mcp.tool()
+@_refusing
+def training_answer(
+    exercise_id: str,
+    answer: str,
+    session: str | None = None,
+) -> dict:
+    """Submit an answer to a training exercise. The answer is scored against
+    the ground truth and a `training.score` ledger event is recorded. If the
+    score meets the threshold, the approach is stored as a `procedure` memory.
+    Returns the score result."""
+    with _lock:
+        s = _session(session)
+        training_engine = rt().training
+    result = training_engine.submit_answer(s, exercise_id, answer)
+    return {
+        "exercise_id": result.exercise_id,
+        "answer": result.answer,
+        "score": result.score,
+        "passed": result.passed,
+        "threshold": result.threshold,
+        "scoring": result.scoring,
+        "ground_truth": result.ground_truth,
+        "detail": result.detail,
+    }
+
+
+@mcp.tool()
+def training_list(session: str | None = None) -> dict:
+    """List all defined training exercises."""
+    with _lock:
+        _session(session)
+        training_engine = rt().training
+    exercises = training_engine.list_exercises()
+    return {
+        "count": len(exercises),
+        "exercises": [
+            {
+                "exercise_id": e.exercise_id,
+                "file_sha256": e.file_sha256,
+                "family": e.family,
+                "subfolder": e.subfolder,
+                "task": e.task,
+                "scoring": e.scoring,
+                "threshold": e.threshold,
+                "parser": e.parser,
+                "defined_by": e.defined_by,
+                "defined_seq": e.defined_seq,
+            }
+            for e in exercises
+        ],
+    }
+
+
+@mcp.tool()
+def training_show(exercise_id: str, session: str | None = None) -> dict:
+    """Show one training exercise by id."""
+    with _lock:
+        _session(session)
+        training_engine = rt().training
+    e = training_engine.get_exercise(exercise_id)
+    if e is None:
+        raise Refused(f"no such exercise: {exercise_id}")
+    return {
+        "exercise_id": e.exercise_id,
+        "file_sha256": e.file_sha256,
+        "family": e.family,
+        "subfolder": e.subfolder,
+        "task": e.task,
+        "ground_truth": e.ground_truth,
+        "scoring": e.scoring,
+        "threshold": e.threshold,
+        "parser": e.parser,
+        "defined_by": e.defined_by,
+        "defined_seq": e.defined_seq,
+    }
+
+
+@mcp.tool()
+def training_scores(exercise_id: str, session: str | None = None) -> dict:
+    """All scores for an exercise, most recent first."""
+    with _lock:
+        _session(session)
+        training_engine = rt().training
+    scores = training_engine.scores_for_exercise(exercise_id)
+    return {"exercise_id": exercise_id, "scores": scores}
+
+
+@mcp.tool()
+def training_agent_scores(
+    agent: str | None = None,
+    session: str | None = None,
+) -> dict:
+    """All scores by an agent, most recent first. Defaults to the acting agent."""
+    with _lock:
+        s = _session(session)
+        training_engine = rt().training
+    if agent is None:
+        agent = s.agent
+    scores = training_engine.scores_by_agent(agent)
+    return {"agent": agent, "scores": scores}
+
+
 # ---------------------------------------------------------------------------- L2: changesets
 class FileChange(BaseModel):
     path: str = Field(description="repository-relative POSIX path, e.g. src/oasis/x.py")

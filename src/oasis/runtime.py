@@ -24,6 +24,7 @@ class Oasis:
         self._promoter = None
         self._ingestor = None
         self._parse = None
+        self._training = None
 
     @property
     def runtimes(self):
@@ -76,6 +77,16 @@ class Oasis:
 
             self._parse = ParseEngine(self.ledger, self.sandbox, self.ingest)
         return self._parse
+
+    @property
+    def training(self):
+        """Training ground (L3): graded exercises with ground truth and
+        procedure-memory capture for passing approaches."""
+        if self._training is None:
+            from .training import TrainingEngine
+
+            self._training = TrainingEngine(self.ledger, self.ingest, self.memory)
+        return self._training
 
     @property
     def sandbox(self):

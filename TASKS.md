@@ -6,8 +6,8 @@ pass / command output seen), and add the evidence in brackets. Keep it in step w
 
 Legend: `[x]` done and verified · `[ ]` open · `[~]` partly done (note says what is missing)
 
-**Current phase: 3 — Phase 2 exit criteria met; Phase 3 in progress: ingest + library hierarchy done (c_acf518b4b93f4943), parsers done (c_6d73273baa134e73, promoted seq 1190, 280/280 tests). Next: training ground exercises.**
-Last updated: 2026-12-30 by Wayfinder (on top of changeset c_6d73273baa134e73, promoted op p_3ce2c91287af, https://github.com/jahboukie/are-oasis).
+**Current phase: 3 — Phase 2 exit criteria met; Phase 3 nearly complete: ingest + library (c_acf518b4b93f4943), parsers (c_6d73273baa134e73), training ground (c_d908a8c9951546ac, promoted seq 1198, 296/296 tests). Remaining: container runner decision (WSL vs Docker), ingest OASIS docs + sample SME corpus.**
+Last updated: 2026-12-30 by Wayfinder (on top of changeset c_d908a8c9951546ac, promoted op p_fcf4b9de59b9, https://github.com/jahboukie/are-oasis).
 
 ---
 
@@ -301,7 +301,7 @@ Exit: library + parsers for PDF, DOCX, XLSX, CSV, EML; exercises graded. Dogfood
 - [ ] Container runner for native PowerShell/bash scripts, if any parser or exercise needs one (deferred from
       Phase 2; decide WSL vs Docker with the user first) [m_f89be96b915440bb]
 - [x] Parsers: PDF, DOCX, XLSX, CSV, EML (then ODT, XLS, MSG, images/OCR) — changeset c_6d73273baa134e73, promoted seq 1190 [src/oasis/parsers/]
-- [ ] Training ground: graded exercises per file type with ground truth; scores ledgered; winning approaches stored as `procedure` memories
+- [x] Training ground: graded exercises per file type with ground truth; scores ledgered; winning approaches stored as `procedure` memories — changeset c_d908a8c9951546ac, promoted seq 1198, 296/296 tests [src/oasis/training.py, tests/test_training.py]
 - [ ] Ingest PLAN.md, CLAUDE.md, TASKS.md and a sample SME corpus
 
 ## Phase 4 — L4 Intelligence Layer
